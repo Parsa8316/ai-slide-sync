@@ -56,7 +56,7 @@
 ### ۱. دریافت پروژه
 
 ```bash
-git clone https://github.com/<USERNAME>/ai-slide-sync.git
+git clone https://github.com/Parsa8316/ai-slide-sync.git
 ```
 
 یا از بخش **Code ← Download ZIP** فایل را دانلود و از حالت فشرده خارج کنید.
