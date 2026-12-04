@@ -167,9 +167,9 @@ Issue و Pull Request خوش‌آمد است. اگر ساختار صفحه‌ی 
 
 ## لایسنس
 
-کد این پروژه تحت لایسنس MIT منتشر شده است.
+کد این پروژه تحت [لایسنس MIT](LICENSE) منتشر شده است.
 
-این پروژه از کتابخانه‌ی pdf.js (متعلق به Mozilla Foundation) استفاده می‌کند که تحت Apache License 2.0 است. فایل‌های داخل پوشه‌ی lib/ همچنان تحت همان لایسنس هستند.
+این پروژه از کتابخانه‌ی [pdf.js](https://github.com/mozilla/pdf.js) (متعلق به Mozilla Foundation) استفاده می‌کند که تحت [Apache License 2.0](lib/LICENSE) است. فایل‌های داخل پوشه‌ی `lib/` همچنان تحت همان لایسنس هستند.
 ---
 
 ## English summary
