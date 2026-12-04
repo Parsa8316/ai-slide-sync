@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="fa" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Slide Sync - PDF Viewer</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: #1e1e22;
+      color: #e6e6eb;
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+      direction: ltr;
+    }
+    #toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      background: #2b2b32;
+      border-bottom: 1px solid #3c3c46;
+      flex-wrap: wrap;
+      direction: ltr;
+    }
+    button, label.btn, select {
+      background: #3d3d48;
+      color: #fff;
+      border: 1px solid #525260;
+      border-radius: 6px;
+      padding: 5px 9px;
+      cursor: pointer;
+      font-size: 12.5px;
+    }
+    button:hover, label.btn:hover { background: #505060; }
+    input[type="number"] {
+      width: 58px;
+      background: #1a1a1f;
+      color: #fff;
+      border: 1px solid #525260;
+      border-radius: 6px;
+      padding: 4px 6px;
+      text-align: center;
+      font-size: 12.5px;
+    }
+    #fileInput { display: none; }
+    #fileName {
+      font-size: 12px;
+      color: #aaaab8;
+      max-width: 160px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .badge {
+      font-size: 12px;
+      color: #9ad1ff;
+      background: #1a2634;
+      border: 1px solid #2f4b66;
+      padding: 3px 8px;
+      border-radius: 6px;
+    }
+    .group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12.5px;
+    }
+    .spacer { flex: 1; }
+    #viewerContainer {
+      flex: 1;
+      overflow: auto;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      padding: 16px;
+      position: relative;
+      direction: ltr;
+    }
+    #pdfCanvas {
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+      background: #fff;
+      display: none;
+      direction: ltr;
+    }
+    #dropHint {
+      margin: auto;
+      padding: 40px 50px;
+      border: 2px dashed #555568;
+      border-radius: 12px;
+      text-align: center;
+      color: #b5b5c4;
+      direction: rtl;
+      line-height: 1.9;
+    }
+    body.dragging #dropHint {
+      border-color: #8ab4f8;
+      color: #fff;
+      background: rgba(138, 180, 248, 0.08);
+    }
+  </style>
+</head>
+<body>
+  <div id="toolbar">
+    <label class="btn" for="fileInput">📂 Open PDF</label>
+    <input type="file" id="fileInput" accept="application/pdf" />
+
+    <button id="prevBtn" title="صفحه قبل">◀</button>
+    <input type="number" id="pageInput" min="1" value="1" />
+    <span id="pageCount">/ 0</span>
+    <button id="nextBtn" title="صفحه بعد">▶</button>
+
+    <button id="zoomOutBtn">-</button>
+    <span id="zoomLabel">100%</span>
+    <button id="zoomInBtn">+</button>
+    <button id="fitWidthBtn">Fit</button>
+
+    <span id="printedBadge" class="badge" title="شماره چاپ‌شده گوشه اسلاید">Slide: -</span>
+    <span id="fileName"></span>
+
+    <div class="spacer"></div>
+
+    <select id="syncMode" title="روش تطبیق شماره با چت">
+      <option value="slide_prefix">اسلاید X ← صفحه PDF</option>
+      <option value="in_file">در فایل: X ← صفحه PDF</option>
+      <option value="printed">شماره چاپ‌شده روی اسلاید</option>
+    </select>
+
+    <label class="group" title="اختلاف دستی (در حالت معمول روی 0 بگذارید)">
+      <span>Offset:</span>
+      <input type="number" id="offsetInput" value="0" step="1" />
+    </label>
+
+    <label class="group" style="cursor: pointer;">
+      <input type="checkbox" id="syncToggle" checked />
+      <span>Sync</span>
+    </label>
+  </div>
+
+  <div id="viewerContainer">
+    <div id="dropHint">
+      فایل PDF را اینجا بکشید و رها کنید<br />
+      یا روی دکمه <strong>Open PDF</strong> کلیک کنید.<br />
+      <small>(آخرین صفحه و تنظیمات هر فایل به‌طور خودکار ذخیره می‌شود)</small>
+    </div>
+    <canvas id="pdfCanvas" dir="ltr"></canvas>
+  </div>
+
+  <script type="module" src="viewer.js"></script>
+</body>
+</html>
