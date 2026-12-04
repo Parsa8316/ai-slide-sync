@@ -24,6 +24,7 @@ const printedBadge = document.getElementById("printedBadge");
 const syncToggle = document.getElementById("syncToggle");
 const syncModeEl = document.getElementById("syncMode");
 const offsetInput = document.getElementById("offsetInput");
+const autoOpenToggle = document.getElementById("autoOpenToggle");
 
 function saveState() {
   if (!currentStorageKey) return;
@@ -155,10 +156,7 @@ function goToPage(num) {
   renderPage(clamped);
 }
 
-async function loadPdfFile(file) {
-  if (!file || file.type !== "application/pdf") return;
-
-  const buffer = await file.arrayBuffer();
+async function openPdfData(buffer, name, size, hashPage = null) {
   pdfDoc = await pdfjsLib.getDocument({
     data: buffer,
     cMapUrl: chrome.runtime.getURL("lib/cmaps/"),
@@ -168,14 +166,16 @@ async function loadPdfFile(file) {
     isEvalSupported: false
   }).promise;
 
-  fileNameEl.textContent = file.name;
+  fileNameEl.textContent = name;
+  fileNameEl.title = name;
   pageCount.textContent = `/ ${pdfDoc.numPages}`;
   pageInput.max = pdfDoc.numPages;
 
   dropHint.style.display = "none";
   canvas.style.display = "block";
 
-  currentStorageKey = `pdfStateV2_${file.name}_${file.size}`;
+  // کلید ذخیره‌سازی برای فایل انتخاب‌شده دستی و فایل بازشده از file:/// یکسان است
+  currentStorageKey = `pdfStateV2_${name}_${size}`;
   chrome.storage.local.get(currentStorageKey, (res) => {
     const saved = res[currentStorageKey];
     let startPage = 1;
@@ -191,8 +191,79 @@ async function loadPdfFile(file) {
       syncModeEl.value = "slide_prefix";
     }
 
+    // اگر آدرس اصلی #page=N داشت، همان اولویت دارد
+    if (hashPage && hashPage >= 1 && hashPage <= pdfDoc.numPages) {
+      startPage = hashPage;
+    }
+
     goToPage(startPage);
   });
+}
+
+// انتخاب دستی فایل (دکمه Open PDF یا Drag & Drop)
+async function loadPdfFile(file) {
+  if (!file || file.type !== "application/pdf") return;
+
+  // دیگر آدرس ?file= قبلی نباید با رفرش دوباره باز شود
+  history.replaceState(null, "", location.pathname);
+
+  const buffer = await file.arrayBuffer();
+  await openPdfData(buffer, file.name, file.size);
+}
+
+function readFileUrl(url) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", url);
+    xhr.responseType = "arraybuffer";
+    xhr.onload = () => {
+      if (xhr.response && xhr.response.byteLength > 0) resolve(xhr.response);
+      else reject(new Error(`خواندن فایل ناموفق بود (status ${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error("خطای دسترسی به فایل"));
+    xhr.send();
+  });
+}
+
+function showLoadError(message) {
+  canvas.style.display = "none";
+  dropHint.style.display = "block";
+  dropHint.innerHTML = "";
+  const line1 = document.createElement("div");
+  line1.textContent = message;
+  const line2 = document.createElement("small");
+  line2.textContent =
+    `اگر دسترسی به فایل‌های محلی فعال نیست: chrome://extensions/?id=${chrome.runtime.id} ` +
+    `← گزینه «Allow access to file URLs» را روشن کنید و صفحه را رفرش کنید.`;
+  dropHint.append(line1, document.createElement("br"), line2);
+}
+
+// باز کردن خودکار PDF محلی از روی پارامتر ?file=
+async function loadPdfFromUrl(rawUrl) {
+  let url = rawUrl;
+  let hashPage = null;
+
+  const hashIdx = rawUrl.indexOf("#");
+  if (hashIdx >= 0) {
+    const m = rawUrl.slice(hashIdx + 1).match(/(?:^|&)page=(\d+)/);
+    if (m) hashPage = parseInt(m[1], 10);
+    url = rawUrl.slice(0, hashIdx);
+  }
+
+  const lastSegment = url.split("?")[0].split("/").pop() || "document.pdf";
+  let name = lastSegment;
+  try {
+    name = decodeURIComponent(lastSegment);
+  } catch {}
+
+  try {
+    const buffer = await readFileUrl(url);
+    const size = buffer.byteLength; // قبل از انتقال بافر به worker
+    await openPdfData(buffer, name, size, hashPage);
+  } catch (err) {
+    console.error("[AI Slide Sync] load error:", err);
+    showLoadError(`باز کردن «${name}» ممکن نشد.`);
+  }
 }
 
 // انتخاب فایل و Drag & Drop
@@ -290,3 +361,15 @@ container.addEventListener(
   },
   { passive: false }
 );
+
+// تنظیم «باز شدن خودکار PDFهای محلی»
+chrome.storage.local.get("autoOpen", ({ autoOpen }) => {
+  autoOpenToggle.checked = autoOpen !== false;
+});
+autoOpenToggle.addEventListener("change", () => {
+  chrome.storage.local.set({ autoOpen: autoOpenToggle.checked });
+});
+
+// شروع: اگر با ?file=... باز شده بود، همان فایل را بارگذاری کن
+const initialFile = new URLSearchParams(location.search).get("file");
+if (initialFile) loadPdfFromUrl(initialFile);

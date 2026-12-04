@@ -232,4 +232,4 @@ chrome.runtime.onMessage.addListener((msg) => {
   } else {
     showToast(`پیدا نشد: ${label}`, false);
   }
-});
+});

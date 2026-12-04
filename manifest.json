@@ -1,10 +1,15 @@
 {
   "manifest_version": 3,
   "name": "AI Slide Sync",
-  "version": "1.1",
+  "version": "1.2",
   "description": "همگام‌سازی خودکار صفحه PDF با چت هوش مصنوعی و ذخیره آخرین صفحه",
-  "permissions": ["tabs", "storage"],
+  "permissions": [
+    "tabs",
+    "storage",
+    "webNavigation"
+  ],
   "host_permissions": [
+    "file:///*",
     "https://gemini.google.com/*",
     "https://chatgpt.com/*",
     "https://claude.ai/*"
@@ -19,11 +24,13 @@
         "https://chatgpt.com/*",
         "https://claude.ai/*"
       ],
-      "js": ["content-ai.js"],
+      "js": [
+        "content-ai.js"
+      ],
       "run_at": "document_idle"
     }
   ],
   "action": {
     "default_title": "باز کردن نمایشگر همگام PDF"
   }
-}
+}
