@@ -176,6 +176,8 @@ Issue و Pull Request خوش‌آمد است. اگر ساختار صفحه‌ی 
 
 **AI Slide Sync** is a Chrome (Manifest V3) extension that keeps a PDF slide deck and an AI chat (Gemini, ChatGPT, Claude) in sync. When you flip to a new page in the built-in pdf.js viewer, the chat tab scrolls to and highlights the matching "Slide X" section of the AI's explanation.
 
+**License:** MIT (the bundled pdf.js in `lib/` is Apache-2.0).
+
 **Install:** clone or download this repo → open `chrome://extensions` → enable *Developer mode* → *Load unpacked* and pick the `ai-slide-sync` folder → open the extension's *Details* and enable **Allow access to file URLs**.
 
 **Use:** open a local PDF (`file:///...pdf`); it opens automatically in the sync viewer. Open an AI chat in another tab, ask it to explain the slides with headings like `Slide X: Title`, and flip through the PDF. Three matching modes (slide prefix, "in file" number, printed slide number) and a manual page offset are available. Everything runs locally; the PDF never leaves your machine.
