@@ -25,6 +25,7 @@ const syncToggle = document.getElementById("syncToggle");
 const syncModeEl = document.getElementById("syncMode");
 const offsetInput = document.getElementById("offsetInput");
 const autoOpenToggle = document.getElementById("autoOpenToggle");
+const autoContinueToggle = document.getElementById("autoContinueToggle");
 
 function saveState() {
   if (!currentStorageKey) return;
@@ -45,6 +46,8 @@ function notifyAI(filePage, printedPage) {
       type: "PDF_PAGE_CHANGED",
       filePage,
       printedPage,
+      totalPages: pdfDoc ? pdfDoc.numPages : null,
+      autoContinue: autoContinueToggle.checked,
       mode: syncModeEl.value,
       offset: parseInt(offsetInput.value, 10) || 0
     });
@@ -368,6 +371,17 @@ chrome.storage.local.get("autoOpen", ({ autoOpen }) => {
 });
 autoOpenToggle.addEventListener("change", () => {
   chrome.storage.local.set({ autoOpen: autoOpenToggle.checked });
+});
+
+// تنظیم «ادامه خودکار ترجمه در چت هوش مصنوعی»
+chrome.storage.local.get("autoContinue", ({ autoContinue }) => {
+  autoContinueToggle.checked = autoContinue !== false;
+});
+autoContinueToggle.addEventListener("change", () => {
+  chrome.storage.local.set({ autoContinue: autoContinueToggle.checked });
+  if (pdfDoc && autoContinueToggle.checked) {
+    notifyAI(currentPage, lastPrintedPage);
+  }
 });
 
 // شروع: اگر با ?file=... باز شده بود، همان فایل را بارگذاری کن

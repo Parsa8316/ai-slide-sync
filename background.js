@@ -54,10 +54,12 @@ chrome.runtime.onMessage.addListener((msg) => {
           type: "SYNC_TO_PAGE",
           filePage: msg.filePage,
           printedPage: msg.printedPage,
+          totalPages: msg.totalPages,
+          autoContinue: msg.autoContinue,
           mode: msg.mode,
           offset: msg.offset
         })
         .catch(() => {});
     }
   });
-});
+});
