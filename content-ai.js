@@ -42,13 +42,19 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+
 function findAllMatches(regex, checkPrefixOnly = false, root = document) {
-  const roots = root === document ? getAiMessageContainers() : [root];
+  const roots =
+    root === document ? getAiMessageContainers() : [root];
 
   const scanRoots = roots.length > 0 ? roots : [document];
 
-  const headingSelector =
-    "h1, h2, h3, h4, h5, h6, [role='heading'], p, li, strong, b";
+  const candidateSelector = [
+    "h1", "h2", "h3", "h4", "h5", "h6",
+    "[role='heading']",
+    "p", "li", "strong", "b",
+    "div", "span"
+  ].join(", ");
 
   const excludedSelector = [
     "pre",
@@ -66,7 +72,7 @@ function findAllMatches(regex, checkPrefixOnly = false, root = document) {
     "[role='menu']",
     "[role='dialog']",
     ".ds-think-content",
-    "[class*='ds-think']",
+    "[class*='ds-think']"
   ].join(", ");
 
   const userSelector = [
@@ -76,37 +82,48 @@ function findAllMatches(regex, checkPrefixOnly = false, root = document) {
     "[data-testid='user-message']",
     "[data-user-message-bubble='true']",
     ".ds-user-message",
-    ".font-user-message",
+    ".font-user-message"
   ].join(", ");
 
   const candidates = new Set();
 
   for (const scanRoot of scanRoots) {
-    if (scanRoot.nodeType === 1 && scanRoot.matches(headingSelector)) {
+    if (!scanRoot) continue;
+
+    if (
+      scanRoot.nodeType === 1 &&
+      scanRoot.matches(candidateSelector)
+    ) {
       candidates.add(scanRoot);
     }
 
-    scanRoot.querySelectorAll(headingSelector).forEach((el) => {
+    scanRoot.querySelectorAll(candidateSelector).forEach((el) => {
       candidates.add(el);
     });
   }
 
-  const matches = [];
+  const matchedElements = [];
 
   for (const el of candidates) {
     if (el.id === "ai-slide-sync-toast") continue;
-
-    if (!isVisible(el)) continue;
 
     if (el.closest(userSelector)) continue;
 
     if (el.closest(excludedSelector)) continue;
 
-    const fullText = normalizeText(el.textContent);
+    // ابتدا textContent؛ در صورت نیاز innerText
+    const rawText =
+      (el.textContent || "").trim() ||
+      (el.innerText || "").trim();
+
+    const fullText = normalizeText(rawText);
 
     if (!fullText) continue;
 
-    const sample = checkPrefixOnly ? fullText.slice(0, 120) : fullText;
+    // در حالت تشخیص تیتر، فقط ابتدای متن اهمیت دارد.
+    const sample = checkPrefixOnly
+      ? fullText.slice(0, 160)
+      : fullText;
 
     if (!checkPrefixOnly && fullText.length > 350) {
       continue;
@@ -114,28 +131,57 @@ function findAllMatches(regex, checkPrefixOnly = false, root = document) {
 
     if (!regex.test(sample)) continue;
 
-    const hasMatchingChild = Array.from(el.children).some((child) => {
-      const childText = normalizeText(child.textContent);
+    if (!isVisible(el)) continue;
 
-      const childSample = checkPrefixOnly ? childText.slice(0, 120) : childText;
-
-      return regex.test(childSample);
-    });
-
-    if (hasMatchingChild) continue;
-
-    matches.push(el);
+    matchedElements.push(el);
   }
 
-  return matches;
+  const matchedSet = new Set(matchedElements);
+
+  // حذف والدهایی که فرزندشان نیز تطبیق واقعی دارد.
+  // چون span و div هم در candidateSelector هستند،
+  // دیگر عنصر منطبق صرفاً به‌خاطر نوع تگ از دست نمی‌رود.
+  const leafMatches = matchedElements.filter((el) => {
+    return !Array.from(el.children).some((child) =>
+      matchedSet.has(child)
+    );
+  });
+
+  // برای اسکرول، ترجیحاً خود تیتر یا پاراگراف را برگردان.
+  const targets = new Set();
+
+  for (const el of leafMatches) {
+    const block = el.closest(
+      "h1, h2, h3, h4, h5, h6, p, li, [role='heading']"
+    );
+
+    targets.add(block || el);
+  }
+
+  const result = Array.from(targets);
+
+  console.info(
+    "[AI Slide Sync] Match search:",
+    {
+      roots: scanRoots.length,
+      candidates: candidates.size,
+      matched: result.length,
+      target: regex.source
+    }
+  );
+
+  return result;
 }
+
+
 
 function makeSlidePrefixRegex(num) {
   return new RegExp(
-    `^[^\\w\\d\\u0600-\\u06FF]*(?:اسلاید|صفحه|slide)\\s*[:：#\\-]?\\s*${num}(?!\\d)`,
-    "i",
+    `^[^\\w\\d\\u0600-\\u06FF]*(?:اسلاید|صفحه|slide)\\s*(?:شماره\\s*)?[:：#\\-–—]?\\s*${num}(?!\\d)`,
+    "i"
   );
 }
+
 
 function makeInFileRegex(num) {
   return new RegExp(
@@ -143,13 +189,17 @@ function makeInFileRegex(num) {
   );
 }
 
+
 function extractLeadingSlideNum(el) {
-  const text = normalizeText(el.textContent).slice(0, 120);
+  const text = normalizeText(el.textContent).slice(0, 160);
+
   const m = text.match(
-    /^[^\w\d\u0600-\u06FF]*(?:اسلاید|صفحه|slide)\s*[:：#\-]?\s*(\d+)/i,
+    /^[^\w\d\u0600-\u06FF]*(?:اسلاید|صفحه|slide)\s*(?:شماره\s*)?[:：#\-–—]?\s*(\d+)/i
   );
+
   return m ? parseInt(m[1], 10) : null;
 }
+
 
 function extractInFileSlideNum(el) {
   const text = normalizeText(el.textContent);
