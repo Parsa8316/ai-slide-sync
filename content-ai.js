@@ -19,10 +19,16 @@ function normalizeText(str) {
 }
 
 function getPlatform() {
-  const host = location.hostname;
-  if (host.includes("gemini.google.com")) return "gemini";
-  if (host.includes("chatgpt.com")) return "chatgpt";
-  if (host.includes("claude.ai")) return "claude";
+  const host = location.hostname.toLowerCase();
+
+  if (host === "gemini.google.com") return "gemini";
+
+  if (host === "chatgpt.com" || host === "chat.openai.com") return "chatgpt";
+
+  if (host === "claude.ai") return "claude";
+
+  if (host === "chat.deepseek.com") return "deepseek";
+
   return "unknown";
 }
 
@@ -37,55 +43,110 @@ function sleep(ms) {
 }
 
 function findAllMatches(regex, checkPrefixOnly = false, root = document) {
-  const nodes = root.querySelectorAll("h1, h2, h3, h4, p, li, strong, b");
-  const aiMatches = [];
-  const userMatches = [];
+  const roots = root === document ? getAiMessageContainers() : [root];
 
-  for (const el of nodes) {
+  const scanRoots = roots.length > 0 ? roots : [document];
+
+  const headingSelector =
+    "h1, h2, h3, h4, h5, h6, [role='heading'], p, li, strong, b";
+
+  const excludedSelector = [
+    "pre",
+    "code",
+    ".md-code-block",
+    ".code-block",
+    "nav",
+    "header",
+    "footer",
+    "button",
+    "textarea",
+    "input",
+    "[hidden]",
+    "[aria-hidden='true']",
+    "[role='menu']",
+    "[role='dialog']",
+    ".ds-think-content",
+    "[class*='ds-think']",
+  ].join(", ");
+
+  const userSelector = [
+    "user-query",
+    "[data-message-author-role='user']",
+    "[data-conversation-role='user']",
+    "[data-testid='user-message']",
+    "[data-user-message-bubble='true']",
+    ".ds-user-message",
+    ".font-user-message",
+  ].join(", ");
+
+  const candidates = new Set();
+
+  for (const scanRoot of scanRoots) {
+    if (scanRoot.nodeType === 1 && scanRoot.matches(headingSelector)) {
+      candidates.add(scanRoot);
+    }
+
+    scanRoot.querySelectorAll(headingSelector).forEach((el) => {
+      candidates.add(el);
+    });
+  }
+
+  const matches = [];
+
+  for (const el of candidates) {
     if (el.id === "ai-slide-sync-toast") continue;
 
+    if (!isVisible(el)) continue;
+
+    if (el.closest(userSelector)) continue;
+
+    if (el.closest(excludedSelector)) continue;
+
     const fullText = normalizeText(el.textContent);
+
     if (!fullText) continue;
 
     const sample = checkPrefixOnly ? fullText.slice(0, 120) : fullText;
-    if (!checkPrefixOnly && fullText.length > 350) continue;
+
+    if (!checkPrefixOnly && fullText.length > 350) {
+      continue;
+    }
+
     if (!regex.test(sample)) continue;
 
-    // انتخاب کوچک‌ترین عنصر داخلی برای هایلایت دقیق تیتر
     const hasMatchingChild = Array.from(el.children).some((child) => {
       const childText = normalizeText(child.textContent);
+
       const childSample = checkPrefixOnly ? childText.slice(0, 120) : childText;
+
       return regex.test(childSample);
     });
+
     if (hasMatchingChild) continue;
 
-    if (el.closest("user-query, [data-message-author-role='user'], [data-testid='user-message']")) {
-      userMatches.push(el);
-    } else {
-      aiMatches.push(el);
-    }
+    matches.push(el);
   }
 
-  return aiMatches.length > 0 ? aiMatches : userMatches;
+  return matches;
 }
 
 function makeSlidePrefixRegex(num) {
   return new RegExp(
     `^[^\\w\\d\\u0600-\\u06FF]*(?:اسلاید|صفحه|slide)\\s*[:：#\\-]?\\s*${num}(?!\\d)`,
-    "i"
+    "i",
   );
 }
 
 function makeInFileRegex(num) {
   return new RegExp(
-    `(?:شماره\\s*)?(?:اسلاید|صفحه)\\s*در\\s*فایل\\s*[:：\\-]?\\s*${num}(?!\\d)`
+    `(?:شماره\\s*)?(?:اسلاید|صفحه)\\s*در\\s*فایل\\s*[:：\\-]?\\s*${num}(?!\\d)`,
   );
 }
 
 function extractLeadingSlideNum(el) {
   const text = normalizeText(el.textContent).slice(0, 120);
   const m = text.match(
-    /^[^\w\d\u0600-\u06FF]*(?:اسلاید|صفحه|slide)\s*[:：#\-]?\s*(\d+)/i
+    /^[^\w\d\u0600-\u06FF]*(?:اسلاید|صفحه|slide)\s*[:：#\-]?\s*(\d+)/i,
   );
   return m ? parseInt(m[1], 10) : null;
 }
@@ -94,14 +155,15 @@ function extractInFileSlideNum(el) {
   const text = normalizeText(el.textContent);
   if (text.length > 350) return null;
   const m = text.match(
-    /(?:شماره\s*)?(?:اسلاید|صفحه)\s*در\s*فایل\s*[:：\-]?\s*(\d+)/
+    /(?:شماره\s*)?(?:اسلاید|صفحه)\s*در\s*فایل\s*[:：\-]?\s*(\d+)/,
   );
   return m ? parseInt(m[1], 10) : null;
 }
 
 function extractSlideNumByMode(el, mode) {
   if (mode === "in_file") return extractInFileSlideNum(el);
-  if (mode === "printed") return extractInFileSlideNum(el) ?? extractLeadingSlideNum(el);
+  if (mode === "printed")
+    return extractInFileSlideNum(el) ?? extractLeadingSlideNum(el);
   return extractLeadingSlideNum(el);
 }
 
@@ -125,7 +187,9 @@ function pickClosestBySlideNum(matches, targetNum) {
 
 function resolveMatch({ filePage, printedPage, mode, offset }) {
   const targetNum = filePage + (Number(offset) || 0);
-  const offsetStr = offset ? ` (${filePage}${offset > 0 ? "+" : ""}${offset})` : "";
+  const offsetStr = offset
+    ? ` (${filePage}${offset > 0 ? "+" : ""}${offset})`
+    : "";
 
   if (mode === "in_file") {
     const matches = findAllMatches(makeInFileRegex(targetNum), false);
@@ -135,14 +199,22 @@ function resolveMatch({ filePage, printedPage, mode, offset }) {
 
   if (mode === "printed") {
     if (!printedPage) {
-      return { el: null, label: `شماره چاپ‌شده روی صفحه ${filePage} پیدا نشد`, targetNum: null };
+      return {
+        el: null,
+        label: `شماره چاپ‌شده روی صفحه ${filePage} پیدا نشد`,
+        targetNum: null,
+      };
     }
     let matches = findAllMatches(makeInFileRegex(printedPage), false);
     if (matches.length === 0) {
       matches = findAllMatches(makeSlidePrefixRegex(printedPage), true);
     }
     const el = pickClosestBySlideNum(matches, targetNum);
-    return { el, label: `شماره روی اسلاید: ${printedPage}`, targetNum: printedPage };
+    return {
+      el,
+      label: `شماره روی اسلاید: ${printedPage}`,
+      targetNum: printedPage,
+    };
   }
 
   const matches = findAllMatches(makeSlidePrefixRegex(targetNum), true);
@@ -151,7 +223,7 @@ function resolveMatch({ filePage, printedPage, mode, offset }) {
   if (matches.length > 1 && printedPage) {
     const printedRegex = makeInFileRegex(printedPage);
     const exactWithPrinted = matches.find((m) =>
-      printedRegex.test(normalizeText(m.textContent))
+      printedRegex.test(normalizeText(m.textContent)),
     );
     if (exactWithPrinted) el = exactWithPrinted;
   }
@@ -200,7 +272,7 @@ function showToast(text, found, bgOverride = null) {
       textOverflow: "ellipsis",
       boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
       transition: "opacity 0.25s ease",
-      pointerEvents: "none"
+      pointerEvents: "none",
     });
     document.body.appendChild(toast);
   }
@@ -217,11 +289,17 @@ function showToast(text, found, bgOverride = null) {
 
 function findScrollableAncestor(el) {
   let parent = el.parentElement;
-  while (parent && parent !== document.body && parent !== document.documentElement) {
+  while (
+    parent &&
+    parent !== document.body &&
+    parent !== document.documentElement
+  ) {
     const style = window.getComputedStyle(parent);
     const overflowY = style.overflowY;
     if (
-      (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
+      (overflowY === "auto" ||
+        overflowY === "scroll" ||
+        overflowY === "overlay") &&
       parent.scrollHeight > parent.clientHeight + 10 &&
       parent.clientHeight > 200
     ) {
@@ -242,13 +320,14 @@ function scrollToWithOffset(el, offsetPx = SCROLL_TOP_OFFSET) {
 
     container.scrollTo({
       top: Math.max(0, targetTop),
-      behavior: "smooth"
+      behavior: "smooth",
     });
   } else {
-    const targetTop = el.getBoundingClientRect().top + window.scrollY - offsetPx;
+    const targetTop =
+      el.getBoundingClientRect().top + window.scrollY - offsetPx;
     window.scrollTo({
       top: Math.max(0, targetTop),
-      behavior: "smooth"
+      behavior: "smooth",
     });
   }
 }
@@ -257,42 +336,99 @@ function scrollToWithOffset(el, offsetPx = SCROLL_TOP_OFFSET) {
 
 function getAiMessageContainers() {
   const platform = getPlatform();
+
   let selectors = [];
 
   if (platform === "gemini") {
+    // همان selectorهای اصلی Gemini
     selectors = ["model-response", "message-content"];
   } else if (platform === "chatgpt") {
-    selectors = ["[data-message-author-role='assistant']"];
+    selectors = [
+      "[data-message-author-role='assistant']",
+      "[data-conversation-role='assistant']",
+      "[data-content-search-unit-key$=':assistant']",
+      "[data-chatgpt-search-unit-key$=':assistant']",
+      ".agent-turn",
+      ".markdown.prose",
+    ];
   } else if (platform === "claude") {
     selectors = [
+      "[data-testid='assistant-message']",
       "[data-is-streaming]",
       ".font-claude-response",
-      ".font-claude-message"
+      ".font-claude-message",
+    ];
+  } else if (platform === "deepseek") {
+    selectors = [
+      ".ds-markdown.ds-assistant-message-main-content",
+      ".ds-assistant-message-main-content",
+      "[data-message-author-role='assistant']",
+      ".ds-markdown",
     ];
   }
 
-  for (const sel of selectors) {
-    const list = Array.from(document.querySelectorAll(sel)).filter(
-      (el) => !el.closest("user-query, [data-message-author-role='user'], [data-testid='user-message']")
-    );
-    if (list.length > 0) return list;
+  const userSelector = [
+    "user-query",
+    "[data-message-author-role='user']",
+    "[data-conversation-role='user']",
+    "[data-testid='user-message']",
+    "[data-user-message-bubble='true']",
+    ".ds-user-message",
+    ".font-user-message",
+  ].join(", ");
+
+  const thinkingSelector = [
+    ".ds-think-content",
+    "[class*='ds-think']",
+    "[data-testid*='thinking' i]",
+    "[data-testid*='reasoning' i]",
+    "[data-thinking='true']",
+    "[data-role='thinking']",
+  ].join(", ");
+
+  for (const selector of selectors) {
+    let elements = [];
+
+    try {
+      elements = Array.from(document.querySelectorAll(selector));
+    } catch {
+      continue;
+    }
+
+    const valid = elements.filter((el) => {
+      if (!isVisible(el)) return false;
+
+      if (el.closest(userSelector)) return false;
+
+      if (platform === "deepseek" && el.closest(thinkingSelector)) return false;
+
+      return true;
+    });
+
+    if (valid.length > 0) {
+      return valid;
+    }
   }
+
   return [];
 }
 
 function getLastAiSlideStats(mode) {
   const containers = getAiMessageContainers();
-  const lastMsgEl = containers.length > 0 ? containers[containers.length - 1] : null;
+  const lastMsgEl =
+    containers.length > 0 ? containers[containers.length - 1] : null;
   const scanRoot = lastMsgEl || document;
 
-  const nodes = scanRoot.querySelectorAll("h1, h2, h3, h4, p, li, strong, b");
+  const nodes = scanRoot.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading'], p, li, strong, b");
   let maxSlide = null;
 
   for (const el of nodes) {
     if (el.id === "ai-slide-sync-toast") continue;
     if (
       !lastMsgEl &&
-      el.closest("user-query, [data-message-author-role='user'], [data-testid='user-message']")
+      el.closest(
+        "user-query, [data-message-author-role='user'], [data-testid='user-message']",
+      )
     ) {
       continue;
     }
@@ -308,67 +444,116 @@ function getLastAiSlideStats(mode) {
   return {
     lastMsgEl,
     maxSlideInLastMsg: maxSlide,
-    usedFallback: !lastMsgEl
+    usedFallback: !lastMsgEl,
   };
 }
 
 function isAIGenerating() {
   const platform = getPlatform();
+
   let selectors = [];
 
   if (platform === "gemini") {
+    // بدون تغییر selectorهای قبلی Gemini
     selectors = [
       'button[aria-label*="Stop" i]',
       'button[aria-label*="توقف"]',
       "button.stop-button",
       'mat-icon[fonticon="stop"]',
-      'mat-icon[data-mat-icon-name="stop"]'
+      'mat-icon[data-mat-icon-name="stop"]',
     ];
   } else if (platform === "chatgpt") {
     selectors = [
       'button[data-testid="stop-button"]',
-      'button[aria-label*="Stop" i]'
+      'button[aria-label*="Stop" i]',
+      '[data-is-streaming="true"]',
     ];
   } else if (platform === "claude") {
     selectors = [
       '[data-is-streaming="true"]',
       'button[aria-label*="Stop" i]',
-      'button[aria-label*="توقف"]'
+      'button[aria-label*="توقف"]',
+    ];
+  } else if (platform === "deepseek") {
+    selectors = [
+      'button[data-testid="stop-button"]',
+      '[data-testid="stop-generation-button"]',
+      'button[aria-label*="Stop" i]',
+      '[aria-label*="停止" i]',
+      '[aria-label*="توقف" i]',
+      '[data-is-streaming="true"]',
     ];
   }
 
-  return selectors.some((sel) =>
-    Array.from(document.querySelectorAll(sel)).some(isVisible)
-  );
+  return selectors.some((selector) => {
+    try {
+      return Array.from(document.querySelectorAll(selector)).some(isVisible);
+    } catch {
+      return false;
+    }
+  });
 }
 
 function findChatInput() {
   const platform = getPlatform();
+
   let selectors = [];
 
   if (platform === "gemini") {
     selectors = [
       'div.ql-editor[contenteditable="true"]',
       'rich-textarea [contenteditable="true"]',
-      '[role="textbox"][contenteditable="true"]'
+      '[role="textbox"][contenteditable="true"]',
     ];
   } else if (platform === "chatgpt") {
     selectors = [
+      'form[data-chatgpt-composer] [contenteditable="true"][role="textbox"]',
+      'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"]',
       "#prompt-textarea",
-      'div.ProseMirror[contenteditable="true"]',
-      'textarea[data-id="root"]'
+      "div.ProseMirror[contenteditable='true']",
+      'textarea[name="prompt-textarea"]',
+      'textarea[data-id="root"]',
+      '[contenteditable="true"][role="textbox"]',
     ];
   } else if (platform === "claude") {
     selectors = [
-      'div.ProseMirror[contenteditable="true"]',
-      '[role="textbox"][contenteditable="true"]'
+      "div.ProseMirror[contenteditable='true']",
+      "fieldset div[contenteditable='true']",
+      '[contenteditable="true"][aria-label*="prompt" i]',
+      '[role="textbox"][contenteditable="true"]',
+    ];
+  } else if (platform === "deepseek") {
+    selectors = [
+      "textarea#chat-input",
+      "#chat-input",
+      'textarea[placeholder*="DeepSeek" i]',
+      'textarea[placeholder*="发送" i]',
+      '[role="textbox"][contenteditable="true"]',
     ];
   }
 
-  for (const sel of selectors) {
-    const candidates = Array.from(document.querySelectorAll(sel)).filter(isVisible);
-    if (candidates.length > 0) return candidates[candidates.length - 1];
+  for (const selector of selectors) {
+    let candidates = [];
+
+    try {
+      candidates = Array.from(document.querySelectorAll(selector));
+    } catch {
+      continue;
+    }
+
+    const valid = candidates.filter(
+      (el) =>
+        isVisible(el) &&
+        !el.disabled &&
+        !el.readOnly &&
+        el.getAttribute("aria-disabled") !== "true",
+    );
+
+    if (valid.length > 0) {
+      return valid[valid.length - 1];
+    }
   }
+
   return null;
 }
 
@@ -380,37 +565,157 @@ function getInputText(input) {
   return (input.innerText || input.textContent || "").replace(/\u200B/g, "");
 }
 
-function findSendButton() {
-  const platform = getPlatform();
-  let selectors = [];
+function getComposerActionRoot(input) {
+  if (!input) return null;
 
-  if (platform === "gemini") {
-    selectors = [
-      "button.send-button",
-      'button[aria-label*="Send" i]',
-      'button[aria-label*="ارسال"]'
-    ];
-  } else if (platform === "chatgpt") {
-    selectors = [
-      'button[data-testid="send-button"]',
-      'button[aria-label*="Send" i]'
-    ];
-  } else if (platform === "claude") {
-    selectors = [
-      'button[aria-label*="Send" i]',
-      'button[aria-label*="ارسال"]'
-    ];
-  }
+  const form = input.closest("form, fieldset");
 
-  for (const sel of selectors) {
-    const btns = Array.from(document.querySelectorAll(sel)).filter(
-      (btn) =>
-        isVisible(btn) &&
-        !btn.disabled &&
-        btn.getAttribute("aria-disabled") !== "true"
+  if (form) return form;
+
+  let node = input.parentElement;
+
+  for (let depth = 0; node && node !== document.body && depth < 6; depth++) {
+    const hasMessages = node.querySelector(
+      "model-response, " +
+        "[data-message-author-role='assistant'], " +
+        ".ds-markdown, .font-claude-message",
     );
-    if (btns.length > 0) return btns[btns.length - 1];
+
+    if (hasMessages) break;
+
+    if (node.querySelector("button, [role='button']")) {
+      return node;
+    }
+
+    node = node.parentElement;
   }
+
+  return input.parentElement;
+}
+
+function findSendButton(input) {
+  const platform = getPlatform();
+
+  const config = {
+    gemini: {
+      scoped: [
+        "button.send-button",
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="ارسال"]',
+      ],
+      global: [
+        "button.send-button",
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="ارسال"]',
+      ],
+    },
+
+    chatgpt: {
+      scoped: [
+        "#composer-submit-button",
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="ارسال"]',
+        'button[type="submit"]',
+      ],
+      global: [
+        "#composer-submit-button",
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="ارسال"]',
+      ],
+    },
+
+    claude: {
+      scoped: [
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="ارسال"]',
+        'button[type="submit"]',
+      ],
+      global: [
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="ارسال"]',
+      ],
+    },
+
+    deepseek: {
+      scoped: [
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="发送" i]',
+        '[role="button"][aria-label*="Send" i]',
+        '[role="button"][aria-label*="发送" i]',
+        'button[type="submit"]',
+      ],
+      global: [
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send" i]',
+        'button[aria-label*="发送" i]',
+        '[role="button"][aria-label*="Send" i]',
+        '[role="button"][aria-label*="发送" i]',
+      ],
+    },
+  };
+
+  const platformConfig = config[platform];
+
+  if (!platformConfig) return null;
+
+  const scope = getComposerActionRoot(input);
+
+  const roots = [];
+
+  if (scope)
+    roots.push({
+      root: scope,
+      selectors: platformConfig.scoped,
+    });
+
+  roots.push({
+    root: document,
+    selectors: platformConfig.global,
+  });
+
+  for (const item of roots) {
+    for (const selector of item.selectors) {
+      let candidates = [];
+
+      try {
+        candidates = Array.from(item.root.querySelectorAll(selector));
+      } catch {
+        continue;
+      }
+
+      const valid = candidates.filter((btn) => {
+        if (!isVisible(btn)) return false;
+
+        if (btn.disabled) return false;
+
+        if (btn.getAttribute("aria-disabled") === "true") {
+          return false;
+        }
+
+        const label = (
+          (btn.getAttribute("aria-label") || "") +
+          " " +
+          (btn.getAttribute("title") || "")
+        ).toLowerCase();
+
+        if (/stop|cancel|توقف|停止/.test(label)) {
+          return false;
+        }
+
+        return true;
+      });
+
+      if (valid.length > 0) {
+        return valid[valid.length - 1];
+      }
+    }
+  }
+
   return null;
 }
 
@@ -441,8 +746,8 @@ function insertPromptText(input, text) {
       new InputEvent("input", {
         bubbles: true,
         inputType: "insertText",
-        data: text
-      })
+        data: text,
+      }),
     );
   }
 }
@@ -459,7 +764,7 @@ async function sendContinuePrompt() {
   insertPromptText(input, AUTO_CONTINUE_PROMPT);
   await sleep(240);
 
-  const sendBtn = findSendButton();
+  const sendBtn = findSendButton(input);
   if (sendBtn) {
     sendBtn.click();
   } else {
@@ -470,8 +775,8 @@ async function sendContinuePrompt() {
         keyCode: 13,
         which: 13,
         bubbles: true,
-        cancelable: true
-      })
+        cancelable: true,
+      }),
     );
   }
 
@@ -521,7 +826,7 @@ function performSync(msg, toastPrefix = "") {
   console.log("[AI Slide Sync]", {
     msg,
     label,
-    matchedText: el ? normalizeText(el.textContent).slice(0, 80) : null
+    matchedText: el ? normalizeText(el.textContent).slice(0, 80) : null,
   });
 
   if (el) {
@@ -541,7 +846,9 @@ async function maybeAutoContinue(msg, matchedEl, targetNum) {
   if (autoContinueInFlight || isAIGenerating()) return;
   if (!targetNum) return;
 
-  const { lastMsgEl, maxSlideInLastMsg, usedFallback } = getLastAiSlideStats(msg.mode);
+  const { lastMsgEl, maxSlideInLastMsg, usedFallback } = getLastAiSlideStats(
+    msg.mode,
+  );
   if (maxSlideInLastMsg === null) return;
 
   // اگر فایل PDF تمام شده و آخرین پیام تا انتهای PDF را پوشش داده، نیازی به «ادامه بده» نیست
@@ -560,7 +867,9 @@ async function maybeAutoContinue(msg, matchedEl, targetNum) {
   const isInLastMessage =
     usedFallback || (matchedEl && lastMsgEl && lastMsgEl.contains(matchedEl));
   const isJustPastLastSlide =
-    !matchedEl && targetNum > maxSlideInLastMsg && targetNum - maxSlideInLastMsg <= 3;
+    !matchedEl &&
+    targetNum > maxSlideInLastMsg &&
+    targetNum - maxSlideInLastMsg <= 3;
 
   if (!isInLastMessage && !isJustPastLastSlide) return;
 
@@ -576,15 +885,26 @@ async function maybeAutoContinue(msg, matchedEl, targetNum) {
 
   if (!result.ok) {
     autoContinueInFlight = false;
-    // اگر کاربر در حال تایپ بود، قفل شماره اسلاید را باز بگذار تا بعداً دوباره امکان‌پذیر باشد
+
+    // تمام شکست‌ها باید امکان تلاش مجدد داشته باشند
+    lastTriggeredMaxSlide = null;
+
     if (result.reason === "user_typing") {
-      lastTriggeredMaxSlide = null;
       showToast("باکس چت خالی نیست؛ «ادامه بده» ارسال نشد", false);
+    } else if (result.reason === "input_not_found") {
+      showToast("ورودی چت پیدا نشد؛ تلاش مجدد انجام می‌شود", false);
+    } else {
+      console.warn("[AI Slide Sync] Auto-continue failed:", result.reason);
     }
+
     return;
   }
 
-  showToast(`در حال ارسال «${AUTO_CONTINUE_PROMPT}» (تا اسلاید ${maxSlideInLastMsg} ترجمه شده)...`, true, "#1565c0");
+  showToast(
+    `در حال ارسال «${AUTO_CONTINUE_PROMPT}» (تا اسلاید ${maxSlideInLastMsg} ترجمه شده)...`,
+    true,
+    "#1565c0",
+  );
 
   // کمی بعد از ارسال به اسلاید فعلی برگرد تا هنگام مطالعه صفحه نپرد
   setTimeout(() => {
