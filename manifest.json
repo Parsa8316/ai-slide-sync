@@ -24,6 +24,7 @@
       "matches": [
         "https://gemini.google.com/*",
         "https://chatgpt.com/*",
+		"https://chat.openai.com/*",
         "https://claude.ai/*",
 		"https://chat.deepseek.com/*"
       ],

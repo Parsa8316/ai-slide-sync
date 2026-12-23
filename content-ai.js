@@ -419,7 +419,9 @@ function getLastAiSlideStats(mode) {
     containers.length > 0 ? containers[containers.length - 1] : null;
   const scanRoot = lastMsgEl || document;
 
-  const nodes = scanRoot.querySelectorAll("h1, h2, h3, h4, h5, h6, [role='heading'], p, li, strong, b");
+  const nodes = scanRoot.querySelectorAll(
+    "h1, h2, h3, h4, h5, h6, [role='heading'], p, li, strong, b",
+  );
   let maxSlide = null;
 
   for (const el of nodes) {
@@ -433,7 +435,6 @@ function getLastAiSlideStats(mode) {
       continue;
     }
 
-    
     const num = extractSlideNumByMode(el, mode);
     if (num !== null && num > 0 && num < 5000) {
       if (maxSlide === null || num > maxSlide) {
@@ -497,7 +498,6 @@ function isAIGenerating() {
 
 function findChatInput() {
   const platform = getPlatform();
-
   let selectors = [];
 
   if (platform === "gemini") {
@@ -508,8 +508,9 @@ function findChatInput() {
     ];
   } else if (platform === "chatgpt") {
     selectors = [
-      'form[data-chatgpt-composer] [contenteditable="true"][role="textbox"]',
-      'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"]',
+      "textarea#pending-conversation-input",
+      'textarea[aria-label="Ask ChatGPT"]',
+      'textarea[placeholder="Ask ChatGPT"]',
       "#prompt-textarea",
       "div.ProseMirror[contenteditable='true']",
       'textarea[name="prompt-textarea"]',
@@ -547,7 +548,8 @@ function findChatInput() {
         isVisible(el) &&
         !el.disabled &&
         !el.readOnly &&
-        el.getAttribute("aria-disabled") !== "true",
+        el.getAttribute("aria-disabled") !== "true" &&
+        !el.closest('[hidden], [aria-hidden="true"]'),
     );
 
     if (valid.length > 0) {
@@ -613,13 +615,18 @@ function findSendButton(input) {
 
     chatgpt: {
       scoped: [
+        'button[data-composer-primary-action][aria-label="Send"]',
+        'button[aria-label="Send"]',
         "#composer-submit-button",
         'button[data-testid="send-button"]',
         'button[aria-label*="Send" i]',
         'button[aria-label*="ارسال"]',
         'button[type="submit"]',
       ],
+
       global: [
+        'button[data-composer-primary-action][aria-label="Send"]',
+        'button[aria-label="Send"]',
         "#composer-submit-button",
         'button[data-testid="send-button"]',
         'button[aria-label*="Send" i]',
@@ -728,10 +735,30 @@ function insertPromptText(input, text) {
       input.tagName === "TEXTAREA"
         ? HTMLTextAreaElement.prototype
         : HTMLInputElement.prototype;
+
     const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-    if (setter) setter.call(input, text);
-    else input.value = text;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
+
+    if (setter) {
+      setter.call(input, text);
+    } else {
+      input.value = text;
+    }
+
+    input.dispatchEvent(
+      new InputEvent("input", {
+        bubbles: true,
+        composed: true,
+        inputType: "insertText",
+        data: text,
+      }),
+    );
+
+    input.dispatchEvent(
+      new Event("change", {
+        bubbles: true,
+      }),
+    );
+
     return;
   }
 
@@ -763,9 +790,15 @@ async function sendContinuePrompt() {
   }
 
   insertPromptText(input, AUTO_CONTINUE_PROMPT);
-  await sleep(240);
+  let sendBtn = null;
 
-  const sendBtn = findSendButton(input);
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await sleep(100);
+
+    sendBtn = findSendButton(input);
+
+    if (sendBtn) break;
+  }
   if (sendBtn) {
     sendBtn.click();
   } else {
