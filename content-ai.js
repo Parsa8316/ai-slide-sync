@@ -334,38 +334,9 @@ function scrollToWithOffset(el, offsetPx = SCROLL_TOP_OFFSET) {
 
 // --- بخش تشخیص پیام آخر و ارسال خودکار «ادامه بده» ---
 
+
 function getAiMessageContainers() {
   const platform = getPlatform();
-
-  let selectors = [];
-
-  if (platform === "gemini") {
-    // همان selectorهای اصلی Gemini
-    selectors = ["model-response", "message-content"];
-  } else if (platform === "chatgpt") {
-    selectors = [
-      "[data-message-author-role='assistant']",
-      "[data-conversation-role='assistant']",
-      "[data-content-search-unit-key$=':assistant']",
-      "[data-chatgpt-search-unit-key$=':assistant']",
-      ".agent-turn",
-      ".markdown.prose",
-    ];
-  } else if (platform === "claude") {
-    selectors = [
-      "[data-testid='assistant-message']",
-      "[data-is-streaming]",
-      ".font-claude-response",
-      ".font-claude-message",
-    ];
-  } else if (platform === "deepseek") {
-    selectors = [
-      ".ds-markdown.ds-assistant-message-main-content",
-      ".ds-assistant-message-main-content",
-      "[data-message-author-role='assistant']",
-      ".ds-markdown",
-    ];
-  }
 
   const userSelector = [
     "user-query",
@@ -376,6 +347,110 @@ function getAiMessageContainers() {
     ".ds-user-message",
     ".font-user-message",
   ].join(", ");
+
+  // --------------------------------------------------
+  // ChatGPT: ابتدا ظرف واقعی پاسخ را پیدا کن.
+  // H4.sr-only فقط برچسب دسترس‌پذیری است، نه پاسخ.
+  // --------------------------------------------------
+  if (platform === "chatgpt") {
+    const exactSelector =
+      "[data-chatgpt-assistant-response][data-final-response]";
+
+    const exactMatches = Array.from(
+      document.querySelectorAll(exactSelector)
+    ).filter((el) => {
+      if (!isVisible(el)) return false;
+      if (el.closest(userSelector)) return false;
+
+      const text = (el.innerText || "").trim();
+      return text.length > 0;
+    });
+
+    if (exactMatches.length > 0) {
+      console.debug(
+        "[AI Slide Sync] ChatGPT response containers:",
+        exactMatches.length
+      );
+
+      return exactMatches;
+    }
+
+    // مسیرهای جایگزین؛ عمداً H4 و sr-only حذف شده‌اند.
+    const fallbackSelectors = [
+      '[data-final-response][data-content-search-unit-key$=":assistant"]',
+      '[data-final-response][data-chatgpt-search-unit-key$=":assistant"]',
+      "div[data-message-author-role='assistant']",
+      ".agent-turn",
+      ".markdown.prose",
+    ];
+
+    for (const selector of fallbackSelectors) {
+      let elements = [];
+
+      try {
+        elements = Array.from(
+          document.querySelectorAll(selector)
+        );
+      } catch {
+        continue;
+      }
+
+      const valid = elements.filter((el) => {
+        if (!isVisible(el)) return false;
+        if (el.closest(userSelector)) return false;
+
+        if (
+          el.classList.contains("sr-only") ||
+          el.matches("h1, h2, h3, h4, h5, h6")
+        ) {
+          return false;
+        }
+
+        return (el.innerText || "").trim().length > 0;
+      });
+
+      if (valid.length > 0) {
+        console.debug(
+          "[AI Slide Sync] ChatGPT fallback containers:",
+          selector,
+          valid.length
+        );
+
+        return valid;
+      }
+    }
+
+    console.warn(
+      "[AI Slide Sync] No ChatGPT assistant response container found."
+    );
+
+    return [];
+  }
+
+  // --------------------------------------------------
+  // سایر پلتفرم‌ها: منطق قبلی حفظ شده است.
+  // --------------------------------------------------
+  let selectors = [];
+
+  if (platform === "gemini") {
+    selectors = ["model-response", "message-content"];
+
+  } else if (platform === "claude") {
+    selectors = [
+      "[data-testid='assistant-message']",
+      "[data-is-streaming]",
+      ".font-claude-response",
+      ".font-claude-message",
+    ];
+
+  } else if (platform === "deepseek") {
+    selectors = [
+      ".ds-markdown.ds-assistant-message-main-content",
+      ".ds-assistant-message-main-content",
+      "[data-message-author-role='assistant']",
+      ".ds-markdown",
+    ];
+  }
 
   const thinkingSelector = [
     ".ds-think-content",
@@ -390,17 +465,23 @@ function getAiMessageContainers() {
     let elements = [];
 
     try {
-      elements = Array.from(document.querySelectorAll(selector));
+      elements = Array.from(
+        document.querySelectorAll(selector)
+      );
     } catch {
       continue;
     }
 
     const valid = elements.filter((el) => {
       if (!isVisible(el)) return false;
-
       if (el.closest(userSelector)) return false;
 
-      if (platform === "deepseek" && el.closest(thinkingSelector)) return false;
+      if (
+        platform === "deepseek" &&
+        el.closest(thinkingSelector)
+      ) {
+        return false;
+      }
 
       return true;
     });
@@ -412,6 +493,8 @@ function getAiMessageContainers() {
 
   return [];
 }
+
+
 
 function getLastAiSlideStats(mode) {
   const containers = getAiMessageContainers();
