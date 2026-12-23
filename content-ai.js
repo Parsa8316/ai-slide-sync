@@ -433,6 +433,7 @@ function getLastAiSlideStats(mode) {
       continue;
     }
 
+    
     const num = extractSlideNumByMode(el, mode);
     if (num !== null && num > 0 && num < 5000) {
       if (maxSlide === null || num > maxSlide) {
