@@ -199,6 +199,7 @@
     const changed = AC.syncConversationKey(policyState, getConversationKey());
     if (changed) {
       clearAutoContinueRetry();
+      cancelPendingScrollAlignment();
       conversationEpoch += 1;
       latestSyncMsg = null;
       latestSyncSnapshot = null;
@@ -872,55 +873,384 @@
     return latestSyncSnapshot;
   }
 
-  function scrollToWithOffset(
-    el,
-    offsetPx = SCROLL_TOP_OFFSET + activeScrollOffsetPx,
-  ) {
+  function cancelPendingScrollAlignment() {
+    if (typeof activeScrollCancel === "function") {
+      const cancel = activeScrollCancel;
+      activeScrollCancel = null;
+      cancel();
+    }
+  }
+
+  let activeScrollCancel = null;
+
+  function cancelPendingScrollAlignment() {
+    if (typeof activeScrollCancel === "function") {
+      const cancel = activeScrollCancel;
+      activeScrollCancel = null;
+      cancel();
+    }
+  }
+
+  function getParentAcrossShadow(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const root =
+      typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    return root && root.host ? root.host : null;
+  }
+
+  function isAncestorAcrossShadow(ancestor, node) {
+    if (!ancestor || !node) return false;
+    if (
+      ancestor === window ||
+      ancestor === document ||
+      ancestor === document.documentElement ||
+      ancestor === document.body
+    ) {
+      return true;
+    }
+    let cur = node;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = getParentAcrossShadow(cur);
+    }
+    return false;
+  }
+
+  function findScrollableAncestor(el) {
+    const viewportHeight =
+      window.innerHeight || document.documentElement?.clientHeight || 0;
+    const candidates = [];
+
+    let parent = getParentAcrossShadow(el);
+    while (
+      parent &&
+      parent !== document.body &&
+      parent !== document.documentElement
+    ) {
+      const style = window.getComputedStyle(parent);
+      const overflowY = style.overflowY;
+      const scrollRange =
+        (parent.scrollHeight || 0) - (parent.clientHeight || 0);
+      if (
+        (overflowY === "auto" ||
+          overflowY === "scroll" ||
+          overflowY === "overlay") &&
+        scrollRange > 10 &&
+        (parent.clientHeight || 0) > 150
+      ) {
+        candidates.push({
+          el: parent,
+          clientHeight: parent.clientHeight || 0,
+          scrollRange,
+        });
+      }
+      parent = getParentAcrossShadow(parent);
+    }
+
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0].el;
+
+    const mainViewportCandidates =
+      viewportHeight > 0
+        ? candidates.filter((c) => c.clientHeight >= viewportHeight * 0.45)
+        : [];
+    const pool =
+      mainViewportCandidates.length > 0 ? mainViewportCandidates : candidates;
+
+    pool.sort((a, b) => b.scrollRange - a.scrollRange);
+    return pool[0].el;
+  }
+
+  function getDesiredViewportTop(container, el, userOffsetPx) {
+    const containerRect = container ? container.getBoundingClientRect() : null;
+    const containerTop = containerRect ? Math.max(0, containerRect.top) : 0;
+    const containerLeft = containerRect ? Math.max(0, containerRect.left) : 0;
+    const containerWidth = containerRect
+      ? containerRect.width
+      : window.innerWidth || document.documentElement?.clientWidth || 0;
+
+    let headerBottom = containerTop;
+
+    if (
+      typeof document.elementsFromPoint === "function" &&
+      containerWidth > 0
+    ) {
+      const aiContainers = getAiMessageContainers();
+      const isInsideMessage = (node) =>
+        Boolean(
+          node.closest?.(USER_MESSAGE_SELECTOR) ||
+          aiContainers.some((c) => c === node || c.contains(node)),
+        );
+
+      const considerHeaderCandidate = (node) => {
+        if (!node || node === el || node === container) return;
+        if (node === document.body || node === document.documentElement) return;
+        if (node.id === "ai-slide-sync-toast") return;
+        if (isAncestorAcrossShadow(node, el)) return;
+        if (isInsideMessage(node)) return;
+
+        const style = window.getComputedStyle(node);
+        if (
+          style.display === "none" ||
+          style.visibility === "hidden" ||
+          Number.parseFloat(style.opacity || "1") === 0
+        ) {
+          return;
+        }
+
+        const isTopBarTag =
+          node.tagName === "HEADER" || node.getAttribute?.("role") === "banner";
+        const isFloating =
+          style.position === "fixed" || style.position === "sticky";
+        if (!isFloating && !isTopBarTag) return;
+
+        const rect = node.getBoundingClientRect();
+        // رد کردن دکمه‌های شناور کوچک؛ فقط نوارهای واقعی بالای صفحه
+        if (!isTopBarTag && rect.width < containerWidth * 0.4) return;
+        if (
+          rect.height >= 24 &&
+          rect.height <= 120 &&
+          rect.top <= containerTop + 20 &&
+          rect.bottom > headerBottom
+        ) {
+          headerBottom = rect.bottom;
+        }
+      };
+
+      try {
+        document
+          .querySelectorAll('header, [role="banner"]')
+          .forEach(considerHeaderCandidate);
+      } catch {
+        // ignore
+      }
+
+      const probeXs = [
+        containerLeft + Math.min(32, containerWidth * 0.15),
+        containerLeft + containerWidth * 0.5,
+        containerLeft + Math.max(containerWidth - 32, containerWidth * 0.85),
+      ];
+      const probeYs = [containerTop + 8, containerTop + 28];
+
+      for (const py of probeYs) {
+        for (const px of probeXs) {
+          let stack = [];
+          try {
+            stack = document.elementsFromPoint(px, py) || [];
+          } catch {
+            continue;
+          }
+          for (const node of stack) {
+            considerHeaderCandidate(node);
+          }
+        }
+      }
+    }
+
+    const visibleTop = Math.max(containerTop, headerBottom);
+    const baseViewportTop =
+      visibleTop > 0 ? visibleTop + 16 : SCROLL_TOP_OFFSET;
+
+    return Math.max(containerTop, baseViewportTop + userOffsetPx);
+  }
+
+  function getScrollPaddingTop(container) {
+    try {
+      const target = container || document.documentElement;
+      if (!target) return 0;
+      const parsed = Number.parseFloat(
+        window.getComputedStyle(target).scrollPaddingTop || "0",
+      );
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function scrollToWithOffset(el, explicitOffsetPx = null) {
     if (!el || !el.isConnected) return;
 
-    const safeOffset = Math.max(
-      0,
-      Number.isFinite(offsetPx) ? offsetPx : SCROLL_TOP_OFFSET,
-    );
-    const prevScrollMarginTop = el.style.scrollMarginTop;
-    el.style.scrollMarginTop = `${safeOffset}px`;
+    cancelPendingScrollAlignment();
+
+    const userOffsetPx = Number.isFinite(explicitOffsetPx)
+      ? explicitOffsetPx - SCROLL_TOP_OFFSET
+      : activeScrollOffsetPx;
+
+    // مسیر fallback برای محیط تست (Node) که scrollIntoView ندارد
+    if (typeof el.scrollIntoView !== "function") {
+      const offsetPx = SCROLL_TOP_OFFSET + userOffsetPx;
+      const targetTop =
+        el.getBoundingClientRect().top + (window.scrollY || 0) - offsetPx;
+      window.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: "smooth",
+      });
+      return;
+    }
+
+    const clampMargin = (val) => Math.min(Math.max(Math.round(val), -500), 600);
 
     const container = findScrollableAncestor(el);
+    const containerTop = container
+      ? Math.max(0, container.getBoundingClientRect().top)
+      : 0;
+    const scrollPaddingTop = getScrollPaddingTop(container);
+    const initialDesiredTop = getDesiredViewportTop(
+      container,
+      el,
+      userOffsetPx,
+    );
 
-    const alignExact = (behavior) => {
-      if (!el.isConnected) return;
-      if (container && container.isConnected) {
-        const containerRect = container.getBoundingClientRect();
-        const elRect = el.getBoundingClientRect();
-        const delta = elRect.top - containerRect.top - safeOffset;
-        if (Math.abs(delta) > 2) {
-          container.scrollBy({ top: delta, behavior });
-        }
-      } else {
-        const elRect = el.getBoundingClientRect();
-        const delta = elRect.top - safeOffset;
-        if (Math.abs(delta) > 2) {
-          window.scrollBy({ top: delta, behavior });
-        }
+    const prevScrollMarginTop = el.style.scrollMarginTop;
+    let currentMargin = clampMargin(
+      initialDesiredTop - containerTop - scrollPaddingTop,
+    );
+    el.style.scrollMarginTop = `${currentMargin}px`;
+
+    // مرحله ۱: پرش نرم بومی مرورگر (بدون تکیه بر مختصات تخمینی قبل از اسکرول)
+    el.scrollIntoView({
+      behavior: "smooth",
+      block: "start",
+      inline: "nearest",
+    });
+
+    let cancelled = false;
+    let settled = false;
+    let idleTimer = null;
+    let maxWaitTimer = null;
+    const followUpTimers = [];
+
+    const removeListeners = () => {
+      document.removeEventListener?.("scroll", onScrollActivity, true);
+      document.removeEventListener?.("scrollend", onScrollEnd, true);
+      window.removeEventListener?.("wheel", onUserInteract, true);
+      window.removeEventListener?.("touchstart", onUserInteract, true);
+      window.removeEventListener?.("pointerdown", onUserInteract, true);
+    };
+
+    const cleanup = () => {
+      if (cancelled) return;
+      cancelled = true;
+      clearTimeout(idleTimer);
+      clearTimeout(maxWaitTimer);
+      for (const id of followUpTimers) clearTimeout(id);
+      followUpTimers.length = 0;
+      removeListeners();
+      if (el.isConnected) {
+        el.style.scrollMarginTop = prevScrollMarginTop;
+      }
+      if (activeScrollCancel === cleanup) {
+        activeScrollCancel = null;
       }
     };
 
-    // مرحله ۱: اسکرول بومی مرورگر که در کانتینرهای مجازی و از وسط صفحه خطای offset ندارد
-    try {
+    activeScrollCancel = cleanup;
+
+    const onUserInteract = () => {
+      cleanup();
+    };
+
+    // مرحله ۲: کالیبراسیون بسته‌حلقه با scrollIntoView فوری (بدون container.scrollTo)
+    const calibrateInstant = () => {
+      if (cancelled || !el.isConnected) return;
+
+      const liveContainer =
+        container && container.isConnected
+          ? container
+          : findScrollableAncestor(el);
+      const desiredTop = getDesiredViewportTop(liveContainer, el, userOffsetPx);
+
+      let beforeTop = el.getBoundingClientRect().top;
+      let delta = beforeTop - desiredTop;
+      if (Math.abs(delta) <= 3) return;
+
+      // اگر در حین اسکرول نرم به‌خاطر content-visibility هنوز از صفحه دور است، اول روی خود المان بپر
+      if (Math.abs(delta) > 250) {
+        el.scrollIntoView({
+          behavior: "instant",
+          block: "start",
+          inline: "nearest",
+        });
+        beforeTop = el.getBoundingClientRect().top;
+        delta = beforeTop - desiredTop;
+        if (Math.abs(delta) <= 3) return;
+      }
+
+      // تنظیم دقیق فاصله با اصلاح scroll-margin-top به اندازه خطای باقی‌مانده
+      const nextMargin = clampMargin(currentMargin - delta);
+      if (nextMargin === currentMargin) return;
+
+      el.style.scrollMarginTop = `${nextMargin}px`;
       el.scrollIntoView({
-        behavior: "smooth",
+        behavior: "instant",
         block: "start",
         inline: "nearest",
       });
-    } catch {
-      alignExact("smooth");
-    }
 
-    // مرحله ۲: تصحیح نهایی پس از پایان انیمیشن (برای زمانی که محتوای بالایی در حین اسکرول تغییر ارتفاع می‌دهد)
-    setTimeout(() => {
-      alignExact("auto");
-      el.style.scrollMarginTop = prevScrollMarginTop;
-    }, 450);
+      const afterTop = el.getBoundingClientRect().top;
+      if (Math.abs(afterTop - beforeTop) >= 1) {
+        currentMargin = nextMargin;
+      } else {
+        // به سقف یا کف اسکرول رسیده‌ایم؛ مارجین را دستکاری نکن
+        el.style.scrollMarginTop = `${currentMargin}px`;
+      }
+    };
+
+    const onScrollSettled = () => {
+      if (cancelled || settled) return;
+      settled = true;
+      clearTimeout(idleTimer);
+      clearTimeout(maxWaitTimer);
+      document.removeEventListener?.("scroll", onScrollActivity, true);
+      document.removeEventListener?.("scrollend", onScrollEnd, true);
+
+      calibrateInstant();
+      followUpTimers.push(setTimeout(calibrateInstant, 160));
+      followUpTimers.push(
+        setTimeout(() => {
+          calibrateInstant();
+          cleanup();
+        }, 420),
+      );
+    };
+
+    const onScrollActivity = (event) => {
+      if (cancelled || settled) return;
+      if (!isAncestorAcrossShadow(event.target, el)) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(onScrollSettled, 160);
+    };
+
+    const onScrollEnd = (event) => {
+      if (cancelled || settled) return;
+      if (!isAncestorAcrossShadow(event.target, el)) return;
+      onScrollSettled();
+    };
+
+    window.addEventListener("wheel", onUserInteract, {
+      passive: true,
+      capture: true,
+    });
+    window.addEventListener("touchstart", onUserInteract, {
+      passive: true,
+      capture: true,
+    });
+    window.addEventListener("pointerdown", onUserInteract, {
+      passive: true,
+      capture: true,
+    });
+    document.addEventListener("scroll", onScrollActivity, {
+      passive: true,
+      capture: true,
+    });
+    document.addEventListener("scrollend", onScrollEnd, {
+      passive: true,
+      capture: true,
+    });
+
+    idleTimer = setTimeout(onScrollSettled, 240);
+    maxWaitTimer = setTimeout(onScrollSettled, 1500);
   }
 
   function focusMatchEntry(
@@ -1477,29 +1807,6 @@
     toastTimer = setTimeout(() => {
       toast.style.opacity = "0";
     }, 2600);
-  }
-
-  function findScrollableAncestor(el) {
-    let parent = el.parentElement;
-    while (
-      parent &&
-      parent !== document.body &&
-      parent !== document.documentElement
-    ) {
-      const style = window.getComputedStyle(parent);
-      const overflowY = style.overflowY;
-      if (
-        (overflowY === "auto" ||
-          overflowY === "scroll" ||
-          overflowY === "overlay") &&
-        parent.scrollHeight > parent.clientHeight + 10 &&
-        parent.clientHeight > 200
-      ) {
-        return parent;
-      }
-      parent = parent.parentElement;
-    }
-    return null;
   }
 
   // --- بخش تشخیص پیام آخر و ارسال خودکار «ادامه بده» ---
