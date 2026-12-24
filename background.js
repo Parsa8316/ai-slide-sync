@@ -1,18 +1,81 @@
-const AI_URLS = [
-  "https://gemini.google.com/*",
-  "https://chatgpt.com/*",
-  "https://chat.openai.com/*",
-  "https://claude.ai/*",
-  'https://chat.deepseek.com/*'
-];
+/* global importScripts, chrome */
+importScripts(
+  "src/shared/validation.js",
+  "src/shared/tab-binding.js",
+  "src/shared/slide-actions.js"
+);
 
+const V = globalThis.AISlideSyncValidation;
+const TB = globalThis.AISlideSyncTabBinding;
+const SA = globalThis.AISlideSyncSlideActions;
 const VIEWER_URL = chrome.runtime.getURL("viewer.html");
+const SESSION_STATE_KEY = "aiSlideSyncSessionV2";
 
-// آیا آدرس، یک فایل PDF محلی (file:///...pdf) است؟
-function isLocalPdf(url) {
-  if (!url || !/^file:\/\//i.test(url)) return false;
-  const path = url.split("#")[0].split("?")[0];
-  return /\.pdf$/i.test(path);
+let cachedAutoOpen = null;
+let sessionQueue = Promise.resolve();
+
+function createEmptySessionState() {
+  return {
+    lastActiveAiTabId: null,
+    lastDeliveredByTab: {},
+    bindingsByViewerTab: {},
+    autoContinueActiveByAiTab: {},
+  };
+}
+
+async function readSessionState() {
+  if (!chrome.storage?.session) {
+    return createEmptySessionState();
+  }
+  try {
+    const data = await chrome.storage.session.get(SESSION_STATE_KEY);
+    const stored = data?.[SESSION_STATE_KEY];
+    if (!stored || typeof stored !== "object") {
+      return createEmptySessionState();
+    }
+    return {
+      lastActiveAiTabId:
+        typeof stored.lastActiveAiTabId === "number"
+          ? stored.lastActiveAiTabId
+          : null,
+      lastDeliveredByTab:
+        stored.lastDeliveredByTab && typeof stored.lastDeliveredByTab === "object"
+          ? { ...stored.lastDeliveredByTab }
+          : {},
+      bindingsByViewerTab:
+        stored.bindingsByViewerTab &&
+        typeof stored.bindingsByViewerTab === "object"
+          ? { ...stored.bindingsByViewerTab }
+          : {},
+      autoContinueActiveByAiTab:
+        stored.autoContinueActiveByAiTab &&
+        typeof stored.autoContinueActiveByAiTab === "object"
+          ? { ...stored.autoContinueActiveByAiTab }
+          : {},
+    };
+  } catch {
+    return createEmptySessionState();
+  }
+}
+
+async function writeSessionState(state) {
+  if (!chrome.storage?.session) return;
+  try {
+    await chrome.storage.session.set({ [SESSION_STATE_KEY]: state });
+  } catch {
+    // Ignore transient session storage errors
+  }
+}
+
+function updateSessionState(mutator) {
+  const run = sessionQueue.then(async () => {
+    const state = await readSessionState();
+    const result = await mutator(state);
+    await writeSessionState(state);
+    return result;
+  });
+  sessionQueue = run.catch(() => {});
+  return run;
 }
 
 function buildViewerUrl(pdfUrl) {
@@ -20,169 +83,623 @@ function buildViewerUrl(pdfUrl) {
 }
 
 async function isAutoOpenEnabled() {
-  const { autoOpen } = await chrome.storage.local.get("autoOpen");
-  return autoOpen !== false; // پیش‌فرض: فعال
+  if (typeof cachedAutoOpen === "boolean") {
+    return cachedAutoOpen;
+  }
+  try {
+    const { autoOpen } = await chrome.storage.local.get("autoOpen");
+    cachedAutoOpen = autoOpen !== false; // پیش‌فرض: فعال
+    return cachedAutoOpen;
+  } catch {
+    return true;
+  }
 }
 
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local" && changes.autoOpen) {
+    cachedAutoOpen = changes.autoOpen.newValue !== false;
+  }
+});
+
+isAutoOpenEnabled().catch(() => {});
+
 // وقتی یک PDF محلی در تب باز می‌شود، خودکار در نمایشگر همگام باز شود
-// (بدون نیاز به انتخاب دستی فایل با دکمه Open PDF)
+// با جلوگیری از تله دکمه Back وقتی کاربر از viewer.html به همان فایل برمی‌گردد
 chrome.webNavigation.onBeforeNavigate.addListener(
   async (details) => {
     if (details.frameId !== 0) return;
-    if (!isLocalPdf(details.url)) return;
-    if (!(await isAutoOpenEnabled())) return;
-    chrome.tabs.update(details.tabId, { url: buildViewerUrl(details.url) });
+    if (typeof details.tabId !== "number" || details.tabId < 0) return;
+    if (details.documentLifecycle === "prerender") return;
+    if (!V.isLocalPdfUrl(details.url)) return;
+
+    const autoOpenEnabled = await isAutoOpenEnabled();
+    if (!autoOpenEnabled) return;
+
+    let currentTabUrl = "";
+    try {
+      const tab = await chrome.tabs.get(details.tabId);
+      currentTabUrl = typeof tab?.url === "string" ? tab.url : "";
+    } catch {
+      return;
+    }
+
+    const shouldRedirect = V.shouldAutoRedirectLocalPdf({
+      targetUrl: details.url,
+      currentTabUrl,
+      viewerBaseUrl: VIEWER_URL,
+      autoOpenEnabled,
+    });
+
+    if (!shouldRedirect) return;
+
+    try {
+      await chrome.tabs.update(details.tabId, {
+        url: buildViewerUrl(details.url),
+      });
+    } catch {
+      // Tab closed or navigated away before update completed
+    }
   },
   { url: [{ schemes: ["file"] }] }
 );
 
-// کلیک روی آیکن اکستنشن:
-// اگر تب فعلی یک PDF محلی است، همان را در نمایشگر همگام باز می‌کند؛ وگرنه نمایشگر خالی
 chrome.action.onClicked.addListener((tab) => {
-  if (tab && isLocalPdf(tab.url)) {
-    chrome.tabs.update(tab.id, { url: buildViewerUrl(tab.url) });
+  if (tab && typeof tab.id === "number" && V.isLocalPdfUrl(tab.url)) {
+    chrome.tabs
+      .update(tab.id, { url: buildViewerUrl(tab.url) })
+      .catch(() => {});
   } else {
-    chrome.tabs.create({ url: VIEWER_URL });
+    chrome.tabs.create({ url: VIEWER_URL }).catch(() => {});
   }
 });
 
 async function queryUniqueAiTabs() {
-  const tabs = await chrome.tabs.query({ url: AI_URLS });
+  const tabs = await chrome.tabs.query({ url: [...V.AI_URLS] });
   const byId = new Map();
   for (const tab of tabs) {
-    if (typeof tab.id === 'number' && !byId.has(tab.id)) {
+    if (
+      typeof tab.id === "number" &&
+      V.isSupportedAiUrl(tab.url) &&
+      !byId.has(tab.id)
+    ) {
       byId.set(tab.id, tab);
     }
   }
   return Array.from(byId.values());
 }
 
-const lastDeliveredByTab = new Map();
-const DEDUP_STORAGE_KEY = 'aiSlideSyncLastDeliveredByTab';
-
-async function loadDedupMap() {
-  if (!chrome.storage?.session) return lastDeliveredByTab;
-  const data = await chrome.storage.session.get(DEDUP_STORAGE_KEY);
-  const stored = data?.[DEDUP_STORAGE_KEY] || {};
-  for (const [tabId, sig] of Object.entries(stored)) {
-    lastDeliveredByTab.set(Number(tabId), sig);
+async function queryOpenViewerTabs() {
+  try {
+    const tabs = await chrome.tabs.query({ url: `${VIEWER_URL}*` });
+    return tabs.filter((t) => typeof t.id === "number");
+  } catch {
+    return [];
   }
-  return lastDeliveredByTab;
 }
 
-async function saveDedupEntry(tabId, signature) {
-  lastDeliveredByTab.set(tabId, signature);
-  if (!chrome.storage?.session) return;
-  const obj = {};
-  for (const [id, sig] of lastDeliveredByTab.entries()) {
-    obj[String(id)] = sig;
+function buildViewerSnapshot(viewerTabId, aiTabs, session) {
+  const rawBinding =
+    viewerTabId !== null
+      ? session.bindingsByViewerTab[String(viewerTabId)]
+      : null;
+  const binding = TB.normalizeBinding(rawBinding);
+
+  // If pinned tab disappeared between restarts, surface explicit disconnected state
+  if (
+    binding.mode === "pinned" &&
+    !binding.disconnected &&
+    binding.targetAiTabId !== null &&
+    !aiTabs.some((t) => t.id === binding.targetAiTabId)
+  ) {
+    binding.disconnected = true;
+    binding.disconnectedReason = "pinned_tab_closed";
   }
-  await chrome.storage.session.set({ [DEDUP_STORAGE_KEY]: obj });
+
+  const resolved = TB.resolveTargetForViewer({
+    binding,
+    aiTabs,
+    lastActiveAiTabId: session.lastActiveAiTabId,
+  });
+
+  const resolvedTargetId = resolved.ok ? resolved.target.id : null;
+  const autoContinueRunning = Boolean(
+    resolvedTargetId !== null &&
+      session.autoContinueActiveByAiTab[String(resolvedTargetId)]?.active
+  );
+
+  return {
+    ok: true,
+    viewerTabId,
+    tabs: aiTabs.map(TB.formatAiTabSummary),
+    binding,
+    resolvedTargetId,
+    resolvedReason: resolved.ok ? null : resolved.reason,
+    autoContinueRunning,
+  };
 }
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  lastDeliveredByTab.delete(tabId);
-  if (chrome.storage?.session) {
-    const obj = {};
-    for (const [id, sig] of lastDeliveredByTab.entries()) {
-      obj[String(id)] = sig;
-    }
-    chrome.storage.session.set({ [DEDUP_STORAGE_KEY]: obj }).catch(() => {});
-  }
-});
+async function broadcastViewerTabsState({
+  closedTabId = null,
+  affectedPinnedViewers = [],
+} = {}) {
+  const viewerTabs = await queryOpenViewerTabs();
+  if (viewerTabs.length === 0) return;
 
-// Track the most recently focused AI tab for single-target actions (e.g., auto-continue).
-let lastActiveAiTabId = null;
+  const [aiTabs, session] = await Promise.all([
+    queryUniqueAiTabs(),
+    readSessionState(),
+  ]);
+
+  const affectedSet = new Set(affectedPinnedViewers);
+
+  for (const vTab of viewerTabs) {
+    const snapshot = buildViewerSnapshot(vTab.id, aiTabs, session);
+    chrome.tabs
+      .sendMessage(vTab.id, {
+        type: "VIEWER_TABS_STATE",
+        ...snapshot,
+        closedTabId,
+        pinnedTargetJustClosed: affectedSet.has(vTab.id),
+      })
+      .catch(() => {});
+  }
+}
+
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   try {
     const tab = await chrome.tabs.get(tabId);
-    if (tab?.url && isSupportedAiUrl(tab.url)) {
-      lastActiveAiTabId = tabId;
+    if (tab?.url && V.isSupportedAiUrl(tab.url)) {
+      await updateSessionState((state) => {
+        state.lastActiveAiTabId = tabId;
+      });
+      await broadcastViewerTabsState();
     }
   } catch {
-    // Tab may have closed before get() resolved.
+    // Tab closed before get() resolved
   }
 });
 
-function isSupportedAiUrl(url) {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const isAiTab = Boolean(tab?.url && V.isSupportedAiUrl(tab.url));
+
+  if (changeInfo.status === "loading" || typeof changeInfo.url === "string") {
+    updateSessionState((state) => {
+      delete state.lastDeliveredByTab[String(tabId)];
+      if (state.autoContinueActiveByAiTab[String(tabId)]) {
+        delete state.autoContinueActiveByAiTab[String(tabId)];
+      }
+    }).catch(() => {});
+  }
+
+  if (
+    isAiTab &&
+    (typeof changeInfo.title === "string" ||
+      typeof changeInfo.url === "string" ||
+      changeInfo.status === "complete")
+  ) {
+    broadcastViewerTabsState().catch(() => {});
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  updateSessionState((state) => {
+    const key = String(tabId);
+    delete state.lastDeliveredByTab[key];
+    delete state.autoContinueActiveByAiTab[key];
+
+    if (state.lastActiveAiTabId === tabId) {
+      state.lastActiveAiTabId = null;
+    }
+
+    return TB.applyTabRemovedToBindings(state.bindingsByViewerTab, tabId);
+  })
+    .then((affectedPinnedViewers) =>
+      broadcastViewerTabsState({
+        closedTabId: tabId,
+        affectedPinnedViewers: affectedPinnedViewers || [],
+      })
+    )
+    .catch(() => {});
+});
+
+async function handleGetAiTabs(sender) {
+  if (!V.isTrustedViewerSender(sender, chrome.runtime.id, VIEWER_URL)) {
+    return { ok: false, reason: "untrusted_sender" };
+  }
+  const viewerTabId =
+    typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+  const [aiTabs, session] = await Promise.all([
+    queryUniqueAiTabs(),
+    readSessionState(),
+  ]);
+
+  const snapshot = buildViewerSnapshot(viewerTabId, aiTabs, session);
+
+  // Persist detected disconnection if a pinned tab went away while SW was asleep
+  if (
+    viewerTabId !== null &&
+    snapshot.binding.mode === "pinned" &&
+    snapshot.binding.disconnected &&
+    !session.bindingsByViewerTab[String(viewerTabId)]?.disconnected
+  ) {
+    await updateSessionState((state) => {
+      state.bindingsByViewerTab[String(viewerTabId)] = snapshot.binding;
+    });
+  }
+
+  return snapshot;
+}
+
+async function handleSetTargetTab(msg, sender) {
+  if (!V.isTrustedViewerSender(sender, chrome.runtime.id, VIEWER_URL)) {
+    return { ok: false, reason: "untrusted_sender" };
+  }
+  const viewerTabId =
+    typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+  if (viewerTabId === null) {
+    return { ok: false, reason: "missing_viewer_tab_id" };
+  }
+
+  const mode = msg.mode === "pinned" ? "pinned" : "auto";
+  const targetTabId =
+    typeof msg.targetTabId === "number" ? msg.targetTabId : null;
+  const setRes = TB.setViewerTargetMode(mode, targetTabId);
+  if (!setRes.ok) {
+    return { ok: false, reason: setRes.reason };
+  }
+
+  const aiTabs = await queryUniqueAiTabs();
+  if (mode === "pinned" && !aiTabs.some((t) => t.id === targetTabId)) {
+    return { ok: false, reason: "pinned_tab_closed" };
+  }
+
+  await updateSessionState((state) => {
+    state.bindingsByViewerTab[String(viewerTabId)] = setRes.binding;
+    if (targetTabId !== null) {
+      delete state.lastDeliveredByTab[String(targetTabId)];
+    }
+  });
+
+  const session = await readSessionState();
+  return buildViewerSnapshot(viewerTabId, aiTabs, session);
+}
+
+async function handlePdfPageChanged(rawMsg, sender) {
+  if (!V.isTrustedViewerSender(sender, chrome.runtime.id, VIEWER_URL)) {
+    return { ok: false, reason: "untrusted_sender" };
+  }
+
+  const parsed = V.validatePageChangedMessage(rawMsg);
+  if (!parsed.ok) {
+    return { ok: false, reason: parsed.reason };
+  }
+
+  const payload = parsed.data;
+  const viewerTabId =
+    typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+
+  const [aiTabs, session] = await Promise.all([
+    queryUniqueAiTabs(),
+    readSessionState(),
+  ]);
+
+  const binding = TB.normalizeBinding(
+    viewerTabId !== null
+      ? session.bindingsByViewerTab[String(viewerTabId)]
+      : null
+  );
+
+  const resolved = TB.resolveTargetForViewer({
+    binding,
+    aiTabs,
+    lastActiveAiTabId: session.lastActiveAiTabId,
+    requestedTabId: payload.targetTabId,
+  });
+
+  if (!resolved.ok || !resolved.target) {
+    if (
+      viewerTabId !== null &&
+      binding.mode === "pinned" &&
+      resolved.reason === "pinned_tab_closed" &&
+      !binding.disconnected
+    ) {
+      await updateSessionState((state) => {
+        const b = TB.normalizeBinding(
+          state.bindingsByViewerTab[String(viewerTabId)]
+        );
+        b.disconnected = true;
+        b.disconnectedReason = "pinned_tab_closed";
+        state.bindingsByViewerTab[String(viewerTabId)] = b;
+      });
+    }
+    return {
+      ok: false,
+      reason: resolved.reason || "no_ai_tab",
+      binding,
+    };
+  }
+
+  const target = resolved.target;
+  const signature = V.buildSyncSignature(payload);
+  const prevSig = session.lastDeliveredByTab[String(target.id)];
+  const autoContinueRunning = Boolean(
+    session.autoContinueActiveByAiTab[String(target.id)]?.active
+  );
+
+  if (!payload.force && !payload.userInitiated && prevSig === signature) {
+    return {
+      ok: true,
+      skipped: true,
+      targetTabId: target.id,
+      targetSummary: TB.formatAiTabSummary(target),
+      platform: V.getPlatformFromUrl(target.url),
+      autoContinueRunning,
+    };
+  }
+
+  const outgoing = {
+    type: "SYNC_TO_PAGE",
+    filePage: payload.filePage,
+    printedPage: payload.printedPage,
+    totalPages: payload.totalPages,
+    autoContinue: payload.autoContinue,
+    continuePrompt: SA.resolveContinuePrompt(payload.continuePrompt),
+    mode: payload.mode,
+    offset: payload.offset,
+    userInitiated: payload.userInitiated,
+    fileKey: payload.fileKey,
+  };
+
   try {
-    const host = new URL(url).hostname;
-    return (
-      host === 'gemini.google.com' ||
-      host === 'chatgpt.com' ||
-      host === 'chat.openai.com' ||
-      host === 'claude.ai' ||
-      host === 'chat.deepseek.com'
-    );
-  } catch {
-    return false;
+    const syncResult = await chrome.tabs.sendMessage(target.id, outgoing);
+    await updateSessionState((state) => {
+      state.lastDeliveredByTab[String(target.id)] = signature;
+      if (viewerTabId !== null) {
+        const nextBinding = TB.normalizeBinding(
+          state.bindingsByViewerTab[String(viewerTabId)]
+        );
+        nextBinding.lastResolvedAiTabId = target.id;
+        state.bindingsByViewerTab[String(viewerTabId)] = nextBinding;
+      }
+    });
+
+    return {
+      ok: true,
+      targetTabId: target.id,
+      targetTitle: target.title || "",
+      targetSummary: TB.formatAiTabSummary(target),
+      platform: V.getPlatformFromUrl(target.url),
+      syncResult: syncResult || null,
+      autoContinueRunning,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      targetTabId: target.id,
+      targetSummary: TB.formatAiTabSummary(target),
+      reason: err?.message || "message_delivery_failed",
+    };
   }
 }
 
-// Use for slide sync broadcasts (deduped per tab so identical state isn't spammed).
-async function broadcastSyncMessage(message, { force = false } = {}) {
-  await loadDedupMap();
-  const tabs = await queryUniqueAiTabs();
-  const signature = JSON.stringify({
-    type: message.type,
-    page: message.page ?? message.slide ?? null,
-    mode: message.mode ?? null,
-    offset: message.offset ?? 0,
-    printed: message.printedNumber ?? message.printed ?? null,
+async function handleAutoContinueStatus(rawMsg, sender) {
+  if (!sender || sender.id !== chrome.runtime.id) {
+    return { ok: false, reason: "untrusted_sender" };
+  }
+  const aiTabId = typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+  if (aiTabId === null || !V.isSupportedAiUrl(sender?.tab?.url || "")) {
+    return { ok: false, reason: "untrusted_ai_tab" };
+  }
+
+  const parsed = TB.validateAutoContinueStatusMessage(rawMsg);
+  if (!parsed.ok) {
+    return { ok: false, reason: parsed.reason };
+  }
+
+  const statusData = parsed.data;
+  const linkedViewers = await updateSessionState((state) => {
+    if (statusData.phase === "running") {
+      state.autoContinueActiveByAiTab[String(aiTabId)] = {
+        active: true,
+        maxSlide: statusData.maxSlide,
+      };
+    } else {
+      delete state.autoContinueActiveByAiTab[String(aiTabId)];
+    }
+    return TB.findViewerTabsLinkedToAiTab(state.bindingsByViewerTab, aiTabId);
   });
 
-  const results = [];
-  for (const tab of tabs) {
-    if (!force && lastDeliveredByTab.get(tab.id) === signature) {
+  for (const viewerTabId of linkedViewers || []) {
+    chrome.tabs
+      .sendMessage(viewerTabId, {
+        type: "VIEWER_AUTO_CONTINUE_STATUS",
+        aiTabId,
+        ...statusData,
+      })
+      .catch(() => {});
+  }
+
+  return { ok: true, notifiedViewers: (linkedViewers || []).length };
+}
+
+async function handleAiJumpToSlide(rawMsg, sender) {
+  if (!sender || sender.id !== chrome.runtime.id) {
+    return { ok: false, reason: "untrusted_sender" };
+  }
+  const aiTabId = typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+  if (aiTabId === null || !V.isSupportedAiUrl(sender?.tab?.url || "")) {
+    return { ok: false, reason: "untrusted_ai_tab" };
+  }
+
+  const parsed = SA.validateAiJumpMessage(rawMsg);
+  if (!parsed.ok) {
+    return { ok: false, reason: parsed.reason };
+  }
+
+  const [openViewers, aiTabs, session] = await Promise.all([
+    queryOpenViewerTabs(),
+    queryUniqueAiTabs(),
+    readSessionState(),
+  ]);
+
+  const targetViewerIds = [];
+  for (const vTab of openViewers) {
+    const binding = TB.normalizeBinding(
+      session.bindingsByViewerTab[String(vTab.id)]
+    );
+
+    if (binding.mode === "pinned") {
+      if (!binding.disconnected && binding.targetAiTabId === aiTabId) {
+        targetViewerIds.push(vTab.id);
+      }
       continue;
     }
+
+    // Auto mode: match if bound to this AI tab, or if not yet synced and auto-resolves to it
+    if (binding.lastResolvedAiTabId === aiTabId) {
+      targetViewerIds.push(vTab.id);
+    } else if (binding.lastResolvedAiTabId === null) {
+      const resolved = TB.resolveTargetForViewer({
+        binding,
+        aiTabs,
+        lastActiveAiTabId: session.lastActiveAiTabId,
+      });
+      if (resolved.ok && resolved.target?.id === aiTabId) {
+        targetViewerIds.push(vTab.id);
+      }
+    }
+  }
+
+  if (targetViewerIds.length === 0) {
+    return { ok: false, deliveredCount: 0, reason: "no_linked_viewer" };
+  }
+
+  let deliveredCount = 0;
+  for (const viewerTabId of targetViewerIds) {
     try {
-      const response = await chrome.tabs.sendMessage(tab.id, message);
-      await saveDedupEntry(tab.id, signature);
-      results.push({ tabId: tab.id, ok: true, response });
-    } catch (err) {
-      // Expected if an AI tab was open before extension reload or still loading.
-      results.push({ tabId: tab.id, ok: false, error: err?.message || String(err) });
+      const res = await chrome.tabs.sendMessage(viewerTabId, {
+        type: "VIEWER_JUMP_TO_SLIDE",
+        aiTabId,
+        ...parsed.data,
+      });
+      if (res?.ok !== false) {
+        deliveredCount += 1;
+      }
+    } catch {
+      // Viewer tab may be reloading or closed
     }
   }
-  return results;
+
+  return {
+    ok: deliveredCount > 0,
+    deliveredCount,
+    reason: deliveredCount > 0 ? null : "viewer_unreachable",
+  };
 }
 
-// Use for one-shot actions (e.g., triggering auto-continue from toolbar/viewer)
-// so multiple open AI tabs never fire duplicate continue prompts simultaneously.
-async function sendToPrimaryAiTab(message) {
-  const tabs = await queryUniqueAiTabs();
-  if (tabs.length === 0) return { ok: false, reason: 'no_ai_tab' };
-
-  const target =
-    tabs.find((t) => t.id === lastActiveAiTabId) ||
-    tabs.find((t) => t.active) ||
-    tabs[0];
-
-  try {
-    const response = await chrome.tabs.sendMessage(target.id, message);
-    return { ok: true, tabId: target.id, response };
-  } catch (err) {
-    return { ok: false, tabId: target.id, reason: err?.message || String(err) };
+async function handleSendSlideToChat(rawMsg, sender) {
+  if (!V.isTrustedViewerSender(sender, chrome.runtime.id, VIEWER_URL)) {
+    return { ok: false, fallbackNeeded: false, reason: "untrusted_sender" };
   }
-}
 
-chrome.runtime.onMessage.addListener((msg) => {
-  if (msg.type !== "PDF_PAGE_CHANGED") return;
+  const parsed = SA.validateSendSlideMessage(rawMsg);
+  if (!parsed.ok) {
+    return { ok: false, fallbackNeeded: false, reason: parsed.reason };
+  }
 
-  chrome.tabs.query({ url: AI_URLS }, (tabs) => {
-    for (const tab of tabs) {
-      chrome.tabs
-        .sendMessage(tab.id, {
-          type: "SYNC_TO_PAGE",
-          filePage: msg.filePage,
-          printedPage: msg.printedPage,
-          totalPages: msg.totalPages,
-          autoContinue: msg.autoContinue,
-          mode: msg.mode,
-          offset: msg.offset
-        })
-        .catch(() => {});
-    }
+  const viewerTabId =
+    typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+  const [aiTabs, session] = await Promise.all([
+    queryUniqueAiTabs(),
+    readSessionState(),
+  ]);
+
+  const binding = TB.normalizeBinding(
+    viewerTabId !== null
+      ? session.bindingsByViewerTab[String(viewerTabId)]
+      : null
+  );
+
+  const resolved = TB.resolveTargetForViewer({
+    binding,
+    aiTabs,
+    lastActiveAiTabId: session.lastActiveAiTabId,
   });
+
+  if (!resolved.ok || !resolved.target) {
+    return {
+      ok: false,
+      fallbackNeeded: true,
+      reason: resolved.reason || "no_ai_tab",
+    };
+  }
+
+  const target = resolved.target;
+  try {
+    const res = await chrome.tabs.sendMessage(target.id, {
+      type: "INSERT_SLIDE_CONTENT",
+      ...parsed.data,
+    });
+    return {
+      ...(res && typeof res === "object" ? res : { ok: false, fallbackNeeded: true }),
+      targetTabId: target.id,
+      targetSummary: TB.formatAiTabSummary(target),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      fallbackNeeded: true,
+      targetTabId: target.id,
+      targetSummary: TB.formatAiTabSummary(target),
+      reason: err?.message || "message_delivery_failed",
+    };
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== "object") return false;
+
+  if (msg.type === "PDF_PAGE_CHANGED") {
+    handlePdfPageChanged(msg, sender)
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false, reason: "internal_error" }));
+    return true;
+  }
+
+  if (msg.type === "GET_AI_TABS") {
+    handleGetAiTabs(sender)
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false, reason: "internal_error" }));
+    return true;
+  }
+
+  if (msg.type === "SET_TARGET_TAB") {
+    handleSetTargetTab(msg, sender)
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false, reason: "internal_error" }));
+    return true;
+  }
+
+  if (msg.type === "AI_AUTO_CONTINUE_STATUS") {
+    handleAutoContinueStatus(msg, sender)
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false, reason: "internal_error" }));
+    return true;
+  }
+
+  if (msg.type === "AI_JUMP_TO_SLIDE") {
+    handleAiJumpToSlide(msg, sender)
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false, reason: "internal_error" }));
+    return true;
+  }
+
+  if (msg.type === "SEND_SLIDE_TO_CHAT") {
+    handleSendSlideToChat(msg, sender)
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false, fallbackNeeded: true, reason: "internal_error" }));
+    return true;
+  }
+
+  return false;
 });

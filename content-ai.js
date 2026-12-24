@@ -1,62 +1,49 @@
-const SCROLL_TOP_OFFSET = 52; // فاصله تیتر تا لبه بالای صفحه (پیکسل)
-const AUTO_CONTINUE_PROMPT = "ادامه بده";
-// مقدار 2 یعنی وقتی تا حداکثر 2 اسلاید مانده به آخر آخرین پیام رسیدیم (۳ اسلاید پایانی: max-2، max-1، max)
-const AUTO_CONTINUE_REMAINING = 2;
-const GENERATION_START_TIMEOUT_MS = 12000;
-const GENERATION_MAX_WAIT_MS = 180000;
+(() => {
+  "use strict";
 
-let latestSyncMsg = null;
-let autoContinueInFlight = false;
-let lastTriggeredMaxSlide = null;
+  if (globalThis.__aiSlideSyncContentLoaded) return;
+  globalThis.__aiSlideSyncContentLoaded = true;
 
-function normalizeText(str) {
-  return (str || "")
-    .replace(/[۰-۹]/g, (d) => "۰۱۲۳۴۵۶۷۸۹".indexOf(d))
-    .replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d))
-    .replace(/\u200c/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+  const V = globalThis.AISlideSyncValidation;
+  const M = globalThis.AISlideSyncMatcher;
+  const AC = globalThis.AISlideSyncAutoContinue;
+  const SA = globalThis.AISlideSyncSlideActions;
+  if (!V || !M || !AC || !SA) return;
 
-function getPlatform() {
-  const host = location.hostname.toLowerCase();
+  const DEBUG = false;
+  const SCROLL_TOP_OFFSET = 52; // فاصله تیتر تا لبه بالای صفحه (پیکسل)
+  const AUTO_CONTINUE_REMAINING = 2;
+  const AUTO_CONTINUE_MAX_CONSECUTIVE = 2;
+  const AUTO_CONTINUE_COOLDOWN_MS = 15000;
+  const GENERATION_START_TIMEOUT_MS = 12000;
+  const GENERATION_MAX_WAIT_MS = 180000;
+  const GENERATION_QUIET_MS = 2000;
+  const BADGE_DEBOUNCE_MS = 450;
+  const JUMP_BTN_CLASS = "ai-slide-sync-jump-btn";
 
-  if (host === "gemini.google.com") return "gemini";
-
-  if (host === "chatgpt.com" || host === "chat.openai.com") return "chatgpt";
-
-  if (host === "claude.ai") return "claude";
-
-  if (host === "chat.deepseek.com") return "deepseek";
-
-  return "unknown";
-}
-
-function isVisible(el) {
-  if (!el) return false;
-  const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-
-function findAllMatches(regex, checkPrefixOnly = false, root = document) {
-  const roots =
-    root === document ? getAiMessageContainers() : [root];
-
-  const scanRoots = roots.length > 0 ? roots : [document];
-
-  const candidateSelector = [
-    "h1", "h2", "h3", "h4", "h5", "h6",
-    "[role='heading']",
-    "p", "li", "strong", "b",
-    "div", "span"
+  const USER_MESSAGE_SELECTOR = [
+    "user-query",
+    "[data-message-author-role='user']",
+    "[data-conversation-role='user']",
+    "[data-testid='user-message']",
+    "[data-user-message-bubble='true']",
+    ".ds-user-message",
+    ".font-user-message",
   ].join(", ");
 
-  const excludedSelector = [
+  const THINKING_SELECTOR = [
+    ".ds-think-content",
+    "[class*='ds-think']",
+    "[data-testid*='thinking' i]",
+    "[data-testid*='reasoning' i]",
+    "[data-thinking='true']",
+    "[data-role='thinking']",
+    "model-thoughts",
+    ".thoughts-container",
+    "[class*='thought-content']",
+  ].join(", ");
+
+  const EXCLUDED_SELECTOR = [
     "pre",
     "code",
     ".md-code-block",
@@ -67,1034 +54,1592 @@ function findAllMatches(regex, checkPrefixOnly = false, root = document) {
     "button",
     "textarea",
     "input",
+    "select",
     "[hidden]",
     "[aria-hidden='true']",
     "[role='menu']",
     "[role='dialog']",
-    ".ds-think-content",
-    "[class*='ds-think']"
+    ".sr-only",
+    ".ai-slide-sync-jump-btn",
+    THINKING_SELECTOR,
   ].join(", ");
 
-  const userSelector = [
-    "user-query",
-    "[data-message-author-role='user']",
-    "[data-conversation-role='user']",
-    "[data-testid='user-message']",
-    "[data-user-message-bubble='true']",
-    ".ds-user-message",
-    ".font-user-message"
+  const SEMANTIC_CANDIDATE_SELECTOR = [
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "[role='heading']",
+    "p",
+    "li",
+    "strong",
+    "b",
   ].join(", ");
 
-  const candidates = new Set();
+  const FALLBACK_CANDIDATE_SELECTOR = "div, span";
 
-  for (const scanRoot of scanRoots) {
-    if (!scanRoot) continue;
+  const BLOCK_TARGET_SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, [role='heading']";
 
-    if (
-      scanRoot.nodeType === 1 &&
-      scanRoot.matches(candidateSelector)
-    ) {
-      candidates.add(scanRoot);
+  let latestSyncMsg = null;
+  let conversationEpoch = 0;
+  const policyState = AC.createPolicyState(getConversationKey());
+  const highlightStateMap = new WeakMap();
+  const badgedHeadings = new WeakSet();
+  let toastTimer = null;
+  let badgeAnnotateTimer = null;
+
+  function getCleanTextContent(el) {
+    if (!el) return "";
+    if (!el.querySelector || !el.querySelector(`.${JUMP_BTN_CLASS}`)) {
+      return (el.textContent || "").trim();
     }
-
-    scanRoot.querySelectorAll(candidateSelector).forEach((el) => {
-      candidates.add(el);
-    });
+    let out = "";
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        out += node.nodeValue || "";
+        return;
+      }
+      if (node.nodeType === 1) {
+        if (
+          node.classList?.contains(JUMP_BTN_CLASS) ||
+          node.dataset?.aiSlideSyncUi === "1"
+        ) {
+          return;
+        }
+        for (const child of node.childNodes) {
+          walk(child);
+        }
+      }
+    };
+    walk(el);
+    return out.trim();
   }
 
-  const matchedElements = [];
-
-  for (const el of candidates) {
-    if (el.id === "ai-slide-sync-toast") continue;
-
-    if (el.closest(userSelector)) continue;
-
-    if (el.closest(excludedSelector)) continue;
-
-    // ابتدا textContent؛ در صورت نیاز innerText
-    const rawText =
-      (el.textContent || "").trim() ||
-      (el.innerText || "").trim();
-
-    const fullText = normalizeText(rawText);
-
-    if (!fullText) continue;
-
-    // در حالت تشخیص تیتر، فقط ابتدای متن اهمیت دارد.
-    const sample = checkPrefixOnly
-      ? fullText.slice(0, 160)
-      : fullText;
-
-    if (!checkPrefixOnly && fullText.length > 350) {
-      continue;
+  function debugLog(...args) {
+    if (DEBUG) {
+      console.info("[AI Slide Sync]", ...args);
     }
-
-    if (!regex.test(sample)) continue;
-
-    if (!isVisible(el)) continue;
-
-    matchedElements.push(el);
   }
 
-  const matchedSet = new Set(matchedElements);
+  function getConversationKey() {
+    return `${location.origin}${location.pathname}`;
+  }
 
-  // حذف والدهایی که فرزندشان نیز تطبیق واقعی دارد.
-  // چون span و div هم در candidateSelector هستند،
-  // دیگر عنصر منطبق صرفاً به‌خاطر نوع تگ از دست نمی‌رود.
-  const leafMatches = matchedElements.filter((el) => {
-    return !Array.from(el.children).some((child) =>
-      matchedSet.has(child)
-    );
+  function ensureConversationFresh() {
+    const changed = AC.syncConversationKey(policyState, getConversationKey());
+    if (changed) {
+      conversationEpoch += 1;
+      latestSyncMsg = null;
+      debugLog("Conversation changed; reset Auto-continue policy state.");
+    }
+    return changed;
+  }
+
+  window.addEventListener("popstate", () => {
+    ensureConversationFresh();
   });
 
-  // برای اسکرول، ترجیحاً خود تیتر یا پاراگراف را برگردان.
-  const targets = new Set();
-
-  for (const el of leafMatches) {
-    const block = el.closest(
-      "h1, h2, h3, h4, h5, h6, p, li, [role='heading']"
-    );
-
-    targets.add(block || el);
+  function getPlatform() {
+    return V.getPlatformFromUrl(location.href);
   }
 
-  const result = Array.from(targets);
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.classList?.contains("sr-only")) return false;
 
-  console.info(
-    "[AI Slide Sync] Match search:",
-    {
-      roots: scanRoots.length,
-      candidates: candidates.size,
-      matched: result.length,
-      target: regex.source
-    }
-  );
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
 
-  return result;
-}
-
-
-
-function makeSlidePrefixRegex(num) {
-  return new RegExp(
-    `^[^\\w\\d\\u0600-\\u06FF]*(?:اسلاید|صفحه|slide)\\s*(?:شماره\\s*)?[:：#\\-–—]?\\s*${num}(?!\\d)`,
-    "i"
-  );
-}
-
-
-function makeInFileRegex(num) {
-  return new RegExp(
-    `(?:شماره\\s*)?(?:اسلاید|صفحه)\\s*در\\s*فایل\\s*[:：\\-]?\\s*${num}(?!\\d)`,
-  );
-}
-
-
-function extractLeadingSlideNum(el) {
-  const text = normalizeText(el.textContent).slice(0, 160);
-
-  const m = text.match(
-    /^[^\w\d\u0600-\u06FF]*(?:اسلاید|صفحه|slide)\s*(?:شماره\s*)?[:：#\-–—]?\s*(\d+)/i
-  );
-
-  return m ? parseInt(m[1], 10) : null;
-}
-
-
-function extractInFileSlideNum(el) {
-  const text = normalizeText(el.textContent);
-  if (text.length > 350) return null;
-  const m = text.match(
-    /(?:شماره\s*)?(?:اسلاید|صفحه)\s*در\s*فایل\s*[:：\-]?\s*(\d+)/,
-  );
-  return m ? parseInt(m[1], 10) : null;
-}
-
-function extractSlideNumByMode(el, mode) {
-  if (mode === "in_file") return extractInFileSlideNum(el);
-  if (mode === "printed")
-    return extractInFileSlideNum(el) ?? extractLeadingSlideNum(el);
-  return extractLeadingSlideNum(el);
-}
-
-function pickClosestBySlideNum(matches, targetNum) {
-  if (matches.length <= 1) return matches[0] || null;
-
-  let bestEl = matches[0];
-  let bestDist = Infinity;
-
-  for (const el of matches) {
-    const num = extractLeadingSlideNum(el);
-    if (num === null) continue;
-    const dist = Math.abs(num - targetNum);
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestEl = el;
-    }
-  }
-  return bestEl;
-}
-
-function resolveMatch({ filePage, printedPage, mode, offset }) {
-  const targetNum = filePage + (Number(offset) || 0);
-  const offsetStr = offset
-    ? ` (${filePage}${offset > 0 ? "+" : ""}${offset})`
-    : "";
-
-  if (mode === "in_file") {
-    const matches = findAllMatches(makeInFileRegex(targetNum), false);
-    const el = pickClosestBySlideNum(matches, targetNum);
-    return { el, label: `در فایل: ${targetNum}${offsetStr}`, targetNum };
-  }
-
-  if (mode === "printed") {
-    if (!printedPage) {
-      return {
-        el: null,
-        label: `شماره چاپ‌شده روی صفحه ${filePage} پیدا نشد`,
-        targetNum: null,
-      };
-    }
-    let matches = findAllMatches(makeInFileRegex(printedPage), false);
-    if (matches.length === 0) {
-      matches = findAllMatches(makeSlidePrefixRegex(printedPage), true);
-    }
-    const el = pickClosestBySlideNum(matches, targetNum);
-    return {
-      el,
-      label: `شماره روی اسلاید: ${printedPage}`,
-      targetNum: printedPage,
-    };
-  }
-
-  const matches = findAllMatches(makeSlidePrefixRegex(targetNum), true);
-  let el = matches[0] || null;
-
-  if (matches.length > 1 && printedPage) {
-    const printedRegex = makeInFileRegex(printedPage);
-    const exactWithPrinted = matches.find((m) =>
-      printedRegex.test(normalizeText(m.textContent)),
-    );
-    if (exactWithPrinted) el = exactWithPrinted;
-  }
-
-  return { el, label: `اسلاید ${targetNum}${offsetStr}`, targetNum };
-}
-
-function highlightElement(el) {
-  const prevTransition = el.style.transition;
-  const prevBg = el.style.backgroundColor;
-  const prevRadius = el.style.borderRadius;
-
-  el.style.transition = "background-color 0.35s ease";
-  el.style.backgroundColor = "rgba(255, 224, 102, 0.32)";
-  el.style.borderRadius = "6px";
-
-  setTimeout(() => {
-    el.style.backgroundColor = prevBg;
-    setTimeout(() => {
-      el.style.transition = prevTransition;
-      el.style.borderRadius = prevRadius;
-    }, 350);
-  }, 1500);
-}
-
-let toastTimer = null;
-function showToast(text, found, bgOverride = null) {
-  let toast = document.getElementById("ai-slide-sync-toast");
-  if (!toast) {
-    toast = document.createElement("div");
-    toast.id = "ai-slide-sync-toast";
-    Object.assign(toast.style, {
-      position: "fixed",
-      bottom: "20px",
-      left: "20px",
-      zIndex: "999999",
-      padding: "8px 14px",
-      borderRadius: "8px",
-      fontSize: "12.5px",
-      fontFamily: "Tahoma, sans-serif",
-      direction: "rtl",
-      color: "#fff",
-      maxWidth: "440px",
-      whiteSpace: "nowrap",
-      overflow: "hidden",
-      textOverflow: "ellipsis",
-      boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
-      transition: "opacity 0.25s ease",
-      pointerEvents: "none",
-    });
-    document.body.appendChild(toast);
-  }
-
-  toast.textContent = text;
-  toast.style.backgroundColor = bgOverride || (found ? "#1b5e20" : "#b26a00");
-  toast.style.opacity = "1";
-
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toast.style.opacity = "0";
-  }, 2600);
-}
-
-function findScrollableAncestor(el) {
-  let parent = el.parentElement;
-  while (
-    parent &&
-    parent !== document.body &&
-    parent !== document.documentElement
-  ) {
-    const style = window.getComputedStyle(parent);
-    const overflowY = style.overflowY;
+    const style = window.getComputedStyle(el);
     if (
-      (overflowY === "auto" ||
-        overflowY === "scroll" ||
-        overflowY === "overlay") &&
-      parent.scrollHeight > parent.clientHeight + 10 &&
-      parent.clientHeight > 200
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse" ||
+      style.opacity === "0"
     ) {
-      return parent;
-    }
-    parent = parent.parentElement;
-  }
-  return null;
-}
-
-function scrollToWithOffset(el, offsetPx = SCROLL_TOP_OFFSET) {
-  const container = findScrollableAncestor(el);
-  if (container) {
-    const containerRect = container.getBoundingClientRect();
-    const elRect = el.getBoundingClientRect();
-    const targetTop =
-      container.scrollTop + (elRect.top - containerRect.top) - offsetPx;
-
-    container.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: "smooth",
-    });
-  } else {
-    const targetTop =
-      el.getBoundingClientRect().top + window.scrollY - offsetPx;
-    window.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: "smooth",
-    });
-  }
-}
-
-// --- بخش تشخیص پیام آخر و ارسال خودکار «ادامه بده» ---
-
-
-function getAiMessageContainers() {
-  const platform = getPlatform();
-
-  const userSelector = [
-    "user-query",
-    "[data-message-author-role='user']",
-    "[data-conversation-role='user']",
-    "[data-testid='user-message']",
-    "[data-user-message-bubble='true']",
-    ".ds-user-message",
-    ".font-user-message",
-  ].join(", ");
-
-  // --------------------------------------------------
-  // ChatGPT: ابتدا ظرف واقعی پاسخ را پیدا کن.
-  // H4.sr-only فقط برچسب دسترس‌پذیری است، نه پاسخ.
-  // --------------------------------------------------
-  if (platform === "chatgpt") {
-    const exactSelector =
-      "[data-chatgpt-assistant-response][data-final-response]";
-
-    const exactMatches = Array.from(
-      document.querySelectorAll(exactSelector)
-    ).filter((el) => {
-      if (!isVisible(el)) return false;
-      if (el.closest(userSelector)) return false;
-
-      const text = (el.innerText || "").trim();
-      return text.length > 0;
-    });
-
-    if (exactMatches.length > 0) {
-      console.debug(
-        "[AI Slide Sync] ChatGPT response containers:",
-        exactMatches.length
-      );
-
-      return exactMatches;
+      return false;
     }
 
-    // مسیرهای جایگزین؛ عمداً H4 و sr-only حذف شده‌اند.
-    const fallbackSelectors = [
-      '[data-final-response][data-content-search-unit-key$=":assistant"]',
-      '[data-final-response][data-chatgpt-search-unit-key$=":assistant"]',
-      "div[data-message-author-role='assistant']",
-      ".agent-turn",
-      ".markdown.prose",
-    ];
+    // Reject visually hidden / sr-only 1x1 clipped boxes
+    if (
+      rect.width <= 1 &&
+      rect.height <= 1 &&
+      (style.overflow === "hidden" ||
+        style.clip === "rect(0px, 0px, 0px, 0px)" ||
+        style.clipPath === "inset(50%)")
+    ) {
+      return false;
+    }
 
-    for (const selector of fallbackSelectors) {
+    return true;
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function getAiMessageContainers() {
+    const platform = getPlatform();
+
+    if (platform === "chatgpt") {
+      const exactSelector =
+        "[data-chatgpt-assistant-response][data-final-response]";
+      const exactMatches = Array.from(
+        document.querySelectorAll(exactSelector)
+      ).filter((el) => {
+        if (!isVisible(el)) return false;
+        if (el.closest(USER_MESSAGE_SELECTOR)) return false;
+        if (el.closest(THINKING_SELECTOR)) return false;
+        return (el.textContent || "").trim().length > 0;
+      });
+
+      if (exactMatches.length > 0) {
+        return exactMatches;
+      }
+
+      const fallbackSelectors = [
+        '[data-final-response][data-content-search-unit-key$=":assistant"]',
+        '[data-final-response][data-chatgpt-search-unit-key$=":assistant"]',
+        "div[data-message-author-role='assistant']",
+        ".agent-turn",
+        ".markdown.prose",
+      ];
+
+      for (const selector of fallbackSelectors) {
+        let elements = [];
+        try {
+          elements = Array.from(document.querySelectorAll(selector));
+        } catch {
+          continue;
+        }
+
+        const valid = elements.filter((el) => {
+          if (!isVisible(el)) return false;
+          if (el.closest(USER_MESSAGE_SELECTOR)) return false;
+          if (el.closest(THINKING_SELECTOR)) return false;
+          if (el.matches("h1, h2, h3, h4, h5, h6")) return false;
+          return (el.textContent || "").trim().length > 0;
+        });
+
+        if (valid.length > 0) {
+          return valid;
+        }
+      }
+
+      return [];
+    }
+
+    let selectors = [];
+    if (platform === "gemini") {
+      selectors = ["model-response", "message-content"];
+    } else if (platform === "claude") {
+      selectors = [
+        "[data-testid='assistant-message']",
+        "[data-is-streaming]",
+        ".font-claude-response",
+        ".font-claude-message",
+      ];
+    } else if (platform === "deepseek") {
+      selectors = [
+        ".ds-markdown.ds-assistant-message-main-content",
+        ".ds-assistant-message-main-content",
+        "[data-message-author-role='assistant']",
+        ".ds-markdown",
+      ];
+    }
+
+    for (const selector of selectors) {
       let elements = [];
-
       try {
-        elements = Array.from(
-          document.querySelectorAll(selector)
-        );
+        elements = Array.from(document.querySelectorAll(selector));
       } catch {
         continue;
       }
 
       const valid = elements.filter((el) => {
         if (!isVisible(el)) return false;
-        if (el.closest(userSelector)) return false;
-
-        if (
-          el.classList.contains("sr-only") ||
-          el.matches("h1, h2, h3, h4, h5, h6")
-        ) {
-          return false;
-        }
-
-        return (el.innerText || "").trim().length > 0;
+        if (el.closest(USER_MESSAGE_SELECTOR)) return false;
+        if (el.closest(THINKING_SELECTOR)) return false;
+        return (el.textContent || "").trim().length > 0;
       });
 
       if (valid.length > 0) {
-        console.debug(
-          "[AI Slide Sync] ChatGPT fallback containers:",
-          selector,
-          valid.length
-        );
-
         return valid;
       }
     }
 
-    console.warn(
-      "[AI Slide Sync] No ChatGPT assistant response container found."
-    );
-
     return [];
   }
 
-  // --------------------------------------------------
-  // سایر پلتفرم‌ها: منطق قبلی حفظ شده است.
-  // --------------------------------------------------
-  let selectors = [];
-
-  if (platform === "gemini") {
-    selectors = ["model-response", "message-content"];
-
-  } else if (platform === "claude") {
-    selectors = [
-      "[data-testid='assistant-message']",
-      "[data-is-streaming]",
-      ".font-claude-response",
-      ".font-claude-message",
-    ];
-
-  } else if (platform === "deepseek") {
-    selectors = [
-      ".ds-markdown.ds-assistant-message-main-content",
-      ".ds-assistant-message-main-content",
-      "[data-message-author-role='assistant']",
-      ".ds-markdown",
-    ];
+  function collectCandidates(scanRoots, selector) {
+    const candidates = new Set();
+    for (const scanRoot of scanRoots) {
+      if (!scanRoot) continue;
+      if (scanRoot.nodeType === 1 && scanRoot.matches(selector)) {
+        candidates.add(scanRoot);
+      }
+      scanRoot.querySelectorAll(selector).forEach((el) => {
+        candidates.add(el);
+      });
+    }
+    return candidates;
   }
 
-  const thinkingSelector = [
-    ".ds-think-content",
-    "[class*='ds-think']",
-    "[data-testid*='thinking' i]",
-    "[data-testid*='reasoning' i]",
-    "[data-thinking='true']",
-    "[data-role='thinking']",
-  ].join(", ");
+  function scanCandidatesWithMatcher(
+    candidates,
+    matcherFn,
+    { checkPrefixOnly = false, isFallbackTags = false } = {}
+  ) {
+    const matchedEntries = [];
 
-  for (const selector of selectors) {
-    let elements = [];
+    for (const el of candidates) {
+      if (el.id === "ai-slide-sync-toast") continue;
+      if (el.closest(USER_MESSAGE_SELECTOR)) continue;
+      if (el.closest(EXCLUDED_SELECTOR)) continue;
 
-    try {
-      elements = Array.from(
-        document.querySelectorAll(selector)
-      );
-    } catch {
-      continue;
+      const rawText = getCleanTextContent(el);
+      if (!rawText) continue;
+
+      // Avoid matching massive outer wrapper divs in fallback div/span pass
+      if (isFallbackTags && rawText.length > 400) continue;
+
+      const fullText = M.normalizeText(rawText);
+      if (!fullText) continue;
+
+      if (!checkPrefixOnly && fullText.length > 350) continue;
+
+      const sample = checkPrefixOnly ? fullText.slice(0, 160) : fullText;
+      const matchRes = matcherFn(sample, fullText);
+      if (!matchRes || !matchRes.matched) continue;
+
+      if (!isVisible(el)) continue;
+
+      matchedEntries.push({
+        el,
+        text: fullText.slice(0, 350),
+        exact: matchRes.exact !== false,
+      });
     }
 
-    const valid = elements.filter((el) => {
-      if (!isVisible(el)) return false;
-      if (el.closest(userSelector)) return false;
+    if (matchedEntries.length === 0) return [];
 
+    // Keep only deepest matched elements (checks full descendant containment, not just direct children)
+    const leafEntries = matchedEntries.filter(
+      (entry) =>
+        !matchedEntries.some(
+          (other) => other.el !== entry.el && entry.el.contains(other.el)
+        )
+    );
+
+    const byTarget = new Map();
+    for (const entry of leafEntries) {
+      const targetEl = entry.el.closest(BLOCK_TARGET_SELECTOR) || entry.el;
+      const existing = byTarget.get(targetEl);
+      if (!existing) {
+        const blockText = M.normalizeText(getCleanTextContent(targetEl)).slice(0, 350);
+        byTarget.set(targetEl, {
+          item: targetEl,
+          text: blockText || entry.text,
+          exact: entry.exact,
+        });
+      } else if (entry.exact && !existing.exact) {
+        existing.exact = true;
+      }
+    }
+
+    return Array.from(byTarget.values());
+  }
+
+  function findAllMatches(matcherFn, { checkPrefixOnly = false, root = document } = {}) {
+    const roots = root === document ? getAiMessageContainers() : [root];
+    const scanRoots = roots.length > 0 ? roots : [document];
+
+    // Pass 1: Semantic headings, paragraphs, list items, bold spans (fast)
+    const semanticCandidates = collectCandidates(
+      scanRoots,
+      SEMANTIC_CANDIDATE_SELECTOR
+    );
+    let results = scanCandidatesWithMatcher(semanticCandidates, matcherFn, {
+      checkPrefixOnly,
+      isFallbackTags: false,
+    });
+
+    // Pass 2: Fallback to div/span ONLY if semantic pass found nothing
+    if (results.length === 0) {
+      const fallbackCandidates = collectCandidates(
+        scanRoots,
+        FALLBACK_CANDIDATE_SELECTOR
+      );
+      results = scanCandidatesWithMatcher(fallbackCandidates, matcherFn, {
+        checkPrefixOnly,
+        isFallbackTags: true,
+      });
+    }
+
+    debugLog("Match search:", {
+      roots: scanRoots.length,
+      matched: results.length,
+    });
+
+    return results;
+  }
+
+  function resolveMatch({ filePage, printedPage, mode, offset }) {
+    const safeOffset = Number.isSafeInteger(offset) ? offset : 0;
+    const rawTarget = filePage + safeOffset;
+    const targetNum = M.toSafeSlideNum(rawTarget);
+    const offsetStr = safeOffset
+      ? ` (${filePage}${safeOffset > 0 ? "+" : ""}${safeOffset})`
+      : "";
+
+    if (mode === "in_file") {
+      if (targetNum === null) {
+        return { el: null, label: `شماره نامعتبر: ${rawTarget}`, targetNum: null };
+      }
+      const matches = findAllMatches(
+        (_sample, fullText) => ({
+          matched: M.matchInFileLabel(fullText, targetNum),
+          exact: true,
+        }),
+        { checkPrefixOnly: false }
+      );
+      const el = M.pickBestCandidate(matches, targetNum, { preferLatest: true });
+      return { el, label: `در فایل: ${targetNum}${offsetStr}`, targetNum };
+    }
+
+    if (mode === "printed") {
+      const safePrinted = M.toSafeSlideNum(printedPage);
+      if (safePrinted === null) {
+        return {
+          el: null,
+          label: `شماره چاپ‌شده روی صفحه ${filePage} پیدا نشد`,
+          targetNum: null,
+        };
+      }
+
+      let matches = findAllMatches(
+        (_sample, fullText) => ({
+          matched: M.matchInFileLabel(fullText, safePrinted),
+          exact: true,
+        }),
+        { checkPrefixOnly: false }
+      );
+
+      if (matches.length === 0) {
+        matches = findAllMatches(
+          (sample) => M.matchSlidePrefix(sample, safePrinted),
+          { checkPrefixOnly: true }
+        );
+      }
+
+      const el = M.pickBestCandidate(matches, targetNum ?? safePrinted, {
+        preferLatest: true,
+      });
+      return {
+        el,
+        label: `شماره روی اسلاید: ${safePrinted}`,
+        targetNum: safePrinted,
+      };
+    }
+
+    // Default: slide_prefix
+    if (targetNum === null) {
+      return { el: null, label: `شماره نامعتبر: ${rawTarget}`, targetNum: null };
+    }
+
+    const matches = findAllMatches(
+      (sample) => M.matchSlidePrefix(sample, targetNum),
+      { checkPrefixOnly: true }
+    );
+    const el = M.pickBestCandidate(matches, targetNum, {
+      printedPage: M.toSafeSlideNum(printedPage),
+      preferLatest: true,
+    });
+
+    return { el, label: `اسلاید ${targetNum}${offsetStr}`, targetNum };
+  }
+
+  function highlightElement(el) {
+    if (!el) return;
+
+    let state = highlightStateMap.get(el);
+    if (state) {
+      clearTimeout(state.fadeTimer);
+      clearTimeout(state.restoreTimer);
+    } else {
+      state = {
+        prevTransition: el.style.transition,
+        prevBg: el.style.backgroundColor,
+        prevRadius: el.style.borderRadius,
+        fadeTimer: null,
+        restoreTimer: null,
+      };
+      highlightStateMap.set(el, state);
+    }
+
+    el.style.transition = "background-color 0.35s ease";
+    el.style.backgroundColor = "rgba(255, 224, 102, 0.32)";
+    el.style.borderRadius = "6px";
+
+    state.fadeTimer = setTimeout(() => {
+      el.style.backgroundColor = state.prevBg;
+      state.restoreTimer = setTimeout(() => {
+        el.style.transition = state.prevTransition;
+        el.style.borderRadius = state.prevRadius;
+        highlightStateMap.delete(el);
+      }, 350);
+    }, 1500);
+  }
+
+  function showToast(text, found, bgOverride = null) {
+    let toast = document.getElementById("ai-slide-sync-toast");
+    if (!toast) {
+      toast = document.createElement("div");
+      toast.id = "ai-slide-sync-toast";
+      Object.assign(toast.style, {
+        position: "fixed",
+        bottom: "20px",
+        left: "20px",
+        zIndex: "999999",
+        padding: "8px 14px",
+        borderRadius: "8px",
+        fontSize: "12.5px",
+        fontFamily: "Tahoma, sans-serif",
+        direction: "rtl",
+        color: "#fff",
+        maxWidth: "440px",
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        boxShadow: "0 4px 14px rgba(0,0,0,0.35)",
+        transition: "opacity 0.25s ease",
+        pointerEvents: "none",
+      });
+      document.body.appendChild(toast);
+    }
+
+    toast.textContent = text;
+    toast.style.backgroundColor = bgOverride || (found ? "#1b5e20" : "#b26a00");
+    toast.style.opacity = "1";
+
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toast.style.opacity = "0";
+    }, 2600);
+  }
+
+  function findScrollableAncestor(el) {
+    let parent = el.parentElement;
+    while (
+      parent &&
+      parent !== document.body &&
+      parent !== document.documentElement
+    ) {
+      const style = window.getComputedStyle(parent);
+      const overflowY = style.overflowY;
       if (
-        platform === "deepseek" &&
-        el.closest(thinkingSelector)
+        (overflowY === "auto" ||
+          overflowY === "scroll" ||
+          overflowY === "overlay") &&
+        parent.scrollHeight > parent.clientHeight + 10 &&
+        parent.clientHeight > 200
       ) {
+        return parent;
+      }
+      parent = parent.parentElement;
+    }
+    return null;
+  }
+
+  function scrollToWithOffset(el, offsetPx = SCROLL_TOP_OFFSET) {
+    const container = findScrollableAncestor(el);
+    if (container) {
+      const containerRect = container.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const targetTop =
+        container.scrollTop + (elRect.top - containerRect.top) - offsetPx;
+
+      container.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: "smooth",
+      });
+    } else {
+      const targetTop =
+        el.getBoundingClientRect().top + window.scrollY - offsetPx;
+      window.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: "smooth",
+      });
+    }
+  }
+
+  // --- بخش تشخیص پیام آخر و ارسال خودکار «ادامه بده» ---
+
+  function getLastAiSlideStats(mode) {
+    const containers = getAiMessageContainers();
+    const lastMsgEl =
+      containers.length > 0 ? containers[containers.length - 1] : null;
+
+    if (!lastMsgEl) {
+      return {
+        lastMsgEl: null,
+        maxSlideInLastMsg: null,
+        usedFallback: true,
+        containerCount: 0,
+      };
+    }
+
+    const scanNodes = (selector, maxTextLen = Infinity) => {
+      let maxSlide = null;
+      const nodes = lastMsgEl.querySelectorAll(selector);
+      for (const el of nodes) {
+        if (el.id === "ai-slide-sync-toast") continue;
+        if (el.closest(USER_MESSAGE_SELECTOR)) continue;
+        if (el.closest(EXCLUDED_SELECTOR)) continue;
+
+        const rawText = getCleanTextContent(el);
+        if (!rawText || rawText.length > maxTextLen) continue;
+
+        const num = M.extractMaxSlideNumByMode(rawText, mode);
+        if (num !== null && num > 0 && num < 5000) {
+          if (!isVisible(el)) continue;
+          if (maxSlide === null || num > maxSlide) {
+            maxSlide = num;
+          }
+        }
+      }
+      return maxSlide;
+    };
+
+    let maxSlide = scanNodes(SEMANTIC_CANDIDATE_SELECTOR);
+    if (maxSlide === null) {
+      maxSlide = scanNodes(FALLBACK_CANDIDATE_SELECTOR, 400);
+    }
+
+    return {
+      lastMsgEl,
+      maxSlideInLastMsg: maxSlide,
+      usedFallback: false,
+      containerCount: containers.length,
+    };
+  }
+
+  function isAIGenerating() {
+    const platform = getPlatform();
+    let selectors = [];
+
+    if (platform === "gemini") {
+      selectors = [
+        'button[aria-label*="Stop" i]:not([aria-label*="voice" i]):not([aria-label*="audio" i])',
+        'button[aria-label*="توقف"]',
+        "button.stop-button",
+        'mat-icon[fonticon="stop"]',
+        'mat-icon[data-mat-icon-name="stop"]',
+      ];
+    } else if (platform === "chatgpt") {
+      selectors = [
+        'button[data-testid="stop-button"]',
+        'button[aria-label*="Stop" i]:not([aria-label*="voice" i]):not([aria-label*="audio" i])',
+        'button[aria-label*="توقف"]',
+        '[data-is-streaming="true"]',
+      ];
+    } else if (platform === "claude") {
+      selectors = [
+        '[data-is-streaming="true"]',
+        'button[aria-label*="Stop" i]:not([aria-label*="voice" i]):not([aria-label*="audio" i])',
+        'button[aria-label*="توقف"]',
+      ];
+    } else if (platform === "deepseek") {
+      selectors = [
+        'button[data-testid="stop-button"]',
+        '[data-testid="stop-generation-button"]',
+        'button[aria-label*="Stop" i]:not([aria-label*="voice" i]):not([aria-label*="audio" i])',
+        '[aria-label*="停止" i]',
+        '[aria-label*="توقف" i]',
+        '[data-is-streaming="true"]',
+      ];
+    }
+
+    return selectors.some((selector) => {
+      try {
+        return Array.from(document.querySelectorAll(selector)).some(isVisible);
+      } catch {
         return false;
       }
-
-      return true;
     });
-
-    if (valid.length > 0) {
-      return valid;
-    }
   }
 
-  return [];
-}
+  function findChatInput() {
+    const platform = getPlatform();
+    let selectors = [];
 
-
-
-function getLastAiSlideStats(mode) {
-  const containers = getAiMessageContainers();
-  const lastMsgEl =
-    containers.length > 0 ? containers[containers.length - 1] : null;
-  const scanRoot = lastMsgEl || document;
-
-  const nodes = scanRoot.querySelectorAll(
-    "h1, h2, h3, h4, h5, h6, [role='heading'], p, li, strong, b",
-  );
-  let maxSlide = null;
-
-  for (const el of nodes) {
-    if (el.id === "ai-slide-sync-toast") continue;
-    if (
-      !lastMsgEl &&
-      el.closest(
-        "user-query, [data-message-author-role='user'], [data-testid='user-message']",
-      )
-    ) {
-      continue;
+    if (platform === "gemini") {
+      selectors = [
+        'div.ql-editor[contenteditable="true"]',
+        'rich-textarea [contenteditable="true"]',
+        '[role="textbox"][contenteditable="true"]',
+      ];
+    } else if (platform === "chatgpt") {
+      selectors = [
+        "textarea#pending-conversation-input",
+        'textarea[aria-label="Ask ChatGPT"]',
+        'textarea[placeholder="Ask ChatGPT"]',
+        "#prompt-textarea",
+        "div.ProseMirror[contenteditable='true']",
+        'textarea[name="prompt-textarea"]',
+        'textarea[data-id="root"]',
+        '[contenteditable="true"][role="textbox"]',
+      ];
+    } else if (platform === "claude") {
+      selectors = [
+        "div.ProseMirror[contenteditable='true']",
+        "fieldset div[contenteditable='true']",
+        '[contenteditable="true"][aria-label*="prompt" i]',
+        '[role="textbox"][contenteditable="true"]',
+      ];
+    } else if (platform === "deepseek") {
+      selectors = [
+        "textarea#chat-input",
+        "#chat-input",
+        'textarea[placeholder*="DeepSeek" i]',
+        'textarea[placeholder*="发送" i]',
+        '[role="textbox"][contenteditable="true"]',
+      ];
     }
 
-    const num = extractSlideNumByMode(el, mode);
-    if (num !== null && num > 0 && num < 5000) {
-      if (maxSlide === null || num > maxSlide) {
-        maxSlide = num;
-      }
-    }
-  }
-
-  return {
-    lastMsgEl,
-    maxSlideInLastMsg: maxSlide,
-    usedFallback: !lastMsgEl,
-  };
-}
-
-function isAIGenerating() {
-  const platform = getPlatform();
-
-  let selectors = [];
-
-  if (platform === "gemini") {
-    // بدون تغییر selectorهای قبلی Gemini
-    selectors = [
-      'button[aria-label*="Stop" i]',
-      'button[aria-label*="توقف"]',
-      "button.stop-button",
-      'mat-icon[fonticon="stop"]',
-      'mat-icon[data-mat-icon-name="stop"]',
-    ];
-  } else if (platform === "chatgpt") {
-    selectors = [
-      'button[data-testid="stop-button"]',
-      'button[aria-label*="Stop" i]',
-      '[data-is-streaming="true"]',
-    ];
-  } else if (platform === "claude") {
-    selectors = [
-      '[data-is-streaming="true"]',
-      'button[aria-label*="Stop" i]',
-      'button[aria-label*="توقف"]',
-    ];
-  } else if (platform === "deepseek") {
-    selectors = [
-      'button[data-testid="stop-button"]',
-      '[data-testid="stop-generation-button"]',
-      'button[aria-label*="Stop" i]',
-      '[aria-label*="停止" i]',
-      '[aria-label*="توقف" i]',
-      '[data-is-streaming="true"]',
-    ];
-  }
-
-  return selectors.some((selector) => {
-    try {
-      return Array.from(document.querySelectorAll(selector)).some(isVisible);
-    } catch {
-      return false;
-    }
-  });
-}
-
-function findChatInput() {
-  const platform = getPlatform();
-  let selectors = [];
-
-  if (platform === "gemini") {
-    selectors = [
-      'div.ql-editor[contenteditable="true"]',
-      'rich-textarea [contenteditable="true"]',
-      '[role="textbox"][contenteditable="true"]',
-    ];
-  } else if (platform === "chatgpt") {
-    selectors = [
-      "textarea#pending-conversation-input",
-      'textarea[aria-label="Ask ChatGPT"]',
-      'textarea[placeholder="Ask ChatGPT"]',
-      "#prompt-textarea",
-      "div.ProseMirror[contenteditable='true']",
-      'textarea[name="prompt-textarea"]',
-      'textarea[data-id="root"]',
-      '[contenteditable="true"][role="textbox"]',
-    ];
-  } else if (platform === "claude") {
-    selectors = [
-      "div.ProseMirror[contenteditable='true']",
-      "fieldset div[contenteditable='true']",
-      '[contenteditable="true"][aria-label*="prompt" i]',
-      '[role="textbox"][contenteditable="true"]',
-    ];
-  } else if (platform === "deepseek") {
-    selectors = [
-      "textarea#chat-input",
-      "#chat-input",
-      'textarea[placeholder*="DeepSeek" i]',
-      'textarea[placeholder*="发送" i]',
-      '[role="textbox"][contenteditable="true"]',
-    ];
-  }
-
-  for (const selector of selectors) {
-    let candidates = [];
-
-    try {
-      candidates = Array.from(document.querySelectorAll(selector));
-    } catch {
-      continue;
-    }
-
-    const valid = candidates.filter(
-      (el) =>
-        isVisible(el) &&
-        !el.disabled &&
-        !el.readOnly &&
-        el.getAttribute("aria-disabled") !== "true" &&
-        !el.closest('[hidden], [aria-hidden="true"]'),
-    );
-
-    if (valid.length > 0) {
-      return valid[valid.length - 1];
-    }
-  }
-
-  return null;
-}
-
-function getInputText(input) {
-  if (!input) return "";
-  if (input.tagName === "TEXTAREA" || input.tagName === "INPUT") {
-    return input.value || "";
-  }
-  return (input.innerText || input.textContent || "").replace(/\u200B/g, "");
-}
-
-function getComposerActionRoot(input) {
-  if (!input) return null;
-
-  const form = input.closest("form, fieldset");
-
-  if (form) return form;
-
-  let node = input.parentElement;
-
-  for (let depth = 0; node && node !== document.body && depth < 6; depth++) {
-    const hasMessages = node.querySelector(
-      "model-response, " +
-        "[data-message-author-role='assistant'], " +
-        ".ds-markdown, .font-claude-message",
-    );
-
-    if (hasMessages) break;
-
-    if (node.querySelector("button, [role='button']")) {
-      return node;
-    }
-
-    node = node.parentElement;
-  }
-
-  return input.parentElement;
-}
-
-function findSendButton(input) {
-  const platform = getPlatform();
-
-  const config = {
-    gemini: {
-      scoped: [
-        "button.send-button",
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="ارسال"]',
-      ],
-      global: [
-        "button.send-button",
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="ارسال"]',
-      ],
-    },
-
-    chatgpt: {
-      scoped: [
-        'button[data-composer-primary-action][aria-label="Send"]',
-        'button[aria-label="Send"]',
-        "#composer-submit-button",
-        'button[data-testid="send-button"]',
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="ارسال"]',
-        'button[type="submit"]',
-      ],
-
-      global: [
-        'button[data-composer-primary-action][aria-label="Send"]',
-        'button[aria-label="Send"]',
-        "#composer-submit-button",
-        'button[data-testid="send-button"]',
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="ارسال"]',
-      ],
-    },
-
-    claude: {
-      scoped: [
-        'button[data-testid="send-button"]',
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="ارسال"]',
-        'button[type="submit"]',
-      ],
-      global: [
-        'button[data-testid="send-button"]',
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="ارسال"]',
-      ],
-    },
-
-    deepseek: {
-      scoped: [
-        'button[data-testid="send-button"]',
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="发送" i]',
-        '[role="button"][aria-label*="Send" i]',
-        '[role="button"][aria-label*="发送" i]',
-        'button[type="submit"]',
-      ],
-      global: [
-        'button[data-testid="send-button"]',
-        'button[aria-label*="Send" i]',
-        'button[aria-label*="发送" i]',
-        '[role="button"][aria-label*="Send" i]',
-        '[role="button"][aria-label*="发送" i]',
-      ],
-    },
-  };
-
-  const platformConfig = config[platform];
-
-  if (!platformConfig) return null;
-
-  const scope = getComposerActionRoot(input);
-
-  const roots = [];
-
-  if (scope)
-    roots.push({
-      root: scope,
-      selectors: platformConfig.scoped,
-    });
-
-  roots.push({
-    root: document,
-    selectors: platformConfig.global,
-  });
-
-  for (const item of roots) {
-    for (const selector of item.selectors) {
+    for (const selector of selectors) {
       let candidates = [];
-
       try {
-        candidates = Array.from(item.root.querySelectorAll(selector));
+        candidates = Array.from(document.querySelectorAll(selector));
       } catch {
         continue;
       }
 
-      const valid = candidates.filter((btn) => {
-        if (!isVisible(btn)) return false;
-
-        if (btn.disabled) return false;
-
-        if (btn.getAttribute("aria-disabled") === "true") {
-          return false;
-        }
-
-        const label = (
-          (btn.getAttribute("aria-label") || "") +
-          " " +
-          (btn.getAttribute("title") || "")
-        ).toLowerCase();
-
-        if (/stop|cancel|توقف|停止/.test(label)) {
-          return false;
-        }
-
-        return true;
-      });
+      const valid = candidates.filter(
+        (el) =>
+          isVisible(el) &&
+          !el.disabled &&
+          !el.readOnly &&
+          el.getAttribute("aria-disabled") !== "true" &&
+          !el.closest('[hidden], [aria-hidden="true"]')
+      );
 
       if (valid.length > 0) {
         return valid[valid.length - 1];
       }
     }
+
+    return null;
   }
 
-  return null;
-}
+  function getInputText(input) {
+    if (!input) return "";
+    if (input.tagName === "TEXTAREA" || input.tagName === "INPUT") {
+      return input.value || "";
+    }
+    return (input.textContent || "").replace(/\u200B/g, "");
+  }
 
-function insertPromptText(input, text) {
-  input.focus();
+  function getComposerActionRoot(input) {
+    if (!input) return null;
 
-  if (input.tagName === "TEXTAREA" || input.tagName === "INPUT") {
-    const proto =
-      input.tagName === "TEXTAREA"
-        ? HTMLTextAreaElement.prototype
-        : HTMLInputElement.prototype;
+    const form = input.closest("form, fieldset");
+    if (form) return form;
 
-    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    let node = input.parentElement;
+    for (let depth = 0; node && node !== document.body && depth < 6; depth++) {
+      const hasMessages = node.querySelector(
+        "model-response, [data-message-author-role='assistant'], .ds-markdown, .font-claude-message"
+      );
+      if (hasMessages) break;
 
-    if (setter) {
-      setter.call(input, text);
-    } else {
-      input.value = text;
+      if (node.querySelector("button, [role='button']")) {
+        return node;
+      }
+      node = node.parentElement;
     }
 
-    input.dispatchEvent(
-      new InputEvent("input", {
-        bubbles: true,
-        composed: true,
-        inputType: "insertText",
-        data: text,
-      }),
-    );
-
-    input.dispatchEvent(
-      new Event("change", {
-        bubbles: true,
-      }),
-    );
-
-    return;
+    return input.parentElement;
   }
 
-  // روش استاندارد برای ویرایشگرهای Quill / ProseMirror / contenteditable
-  let inserted = false;
-  try {
-    inserted = document.execCommand("insertText", false, text);
-  } catch {}
+  function findSendButton(input) {
+    const platform = getPlatform();
 
-  if (!inserted || !getInputText(input).includes(text)) {
-    input.textContent = text;
-    input.dispatchEvent(
-      new InputEvent("input", {
-        bubbles: true,
-        inputType: "insertText",
-        data: text,
-      }),
-    );
-  }
-}
+    // Scoped search inside composer; global fallback strictly limited to unambiguous composer IDs/testids
+    const config = {
+      gemini: {
+        scoped: [
+          "button.send-button",
+          'button[aria-label*="Send" i]',
+          'button[aria-label*="ارسال"]',
+        ],
+        globalStrict: ["button.send-button"],
+      },
+      chatgpt: {
+        scoped: [
+          'button[data-composer-primary-action][aria-label="Send"]',
+          'button[aria-label="Send"]',
+          "#composer-submit-button",
+          'button[data-testid="send-button"]',
+          'button[aria-label*="Send" i]',
+          'button[aria-label*="ارسال"]',
+          'button[type="submit"]',
+        ],
+        globalStrict: [
+          "#composer-submit-button",
+          'button[data-composer-primary-action][aria-label="Send"]',
+          'button[data-testid="send-button"]',
+        ],
+      },
+      claude: {
+        scoped: [
+          'button[data-testid="send-button"]',
+          'button[aria-label*="Send" i]',
+          'button[aria-label*="ارسال"]',
+          'button[type="submit"]',
+        ],
+        globalStrict: ['button[data-testid="send-button"]'],
+      },
+      deepseek: {
+        scoped: [
+          'button[data-testid="send-button"]',
+          'button[aria-label*="Send" i]',
+          'button[aria-label*="发送" i]',
+          '[role="button"][aria-label*="Send" i]',
+          '[role="button"][aria-label*="发送" i]',
+          'button[type="submit"]',
+        ],
+        globalStrict: ['button[data-testid="send-button"]'],
+      },
+    };
 
-async function sendContinuePrompt() {
-  const input = findChatInput();
-  if (!input) return { ok: false, reason: "input_not_found" };
+    const platformConfig = config[platform];
+    if (!platformConfig) return null;
 
-  // اگر کاربر خودش در حال نوشتن پیامی است، مزاحمش نشو
-  if (getInputText(input).trim().length > 0) {
-    return { ok: false, reason: "user_typing" };
-  }
+    const scope = getComposerActionRoot(input);
+    const roots = [];
+    if (scope) {
+      roots.push({ root: scope, selectors: platformConfig.scoped });
+    }
+    if (platformConfig.globalStrict.length > 0) {
+      roots.push({ root: document, selectors: platformConfig.globalStrict });
+    }
 
-  insertPromptText(input, AUTO_CONTINUE_PROMPT);
-  let sendBtn = null;
+    for (const item of roots) {
+      for (const selector of item.selectors) {
+        let candidates = [];
+        try {
+          candidates = Array.from(item.root.querySelectorAll(selector));
+        } catch {
+          continue;
+        }
 
-  for (let attempt = 0; attempt < 10; attempt++) {
-    await sleep(100);
+        const valid = candidates.filter((btn) => {
+          if (!isVisible(btn)) return false;
+          if (btn.disabled) return false;
+          if (btn.getAttribute("aria-disabled") === "true") return false;
 
-    sendBtn = findSendButton(input);
+          const label = (
+            (btn.getAttribute("aria-label") || "") +
+            " " +
+            (btn.getAttribute("title") || "")
+          ).toLowerCase();
 
-    if (sendBtn) break;
-  }
-  if (sendBtn) {
-    sendBtn.click();
-  } else {
-    input.dispatchEvent(
-      new KeyboardEvent("keydown", {
-        key: "Enter",
-        code: "Enter",
-        keyCode: 13,
-        which: 13,
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
-  }
+          if (/stop|cancel|توقف|停止|feedback|share|copy/.test(label)) {
+            return false;
+          }
 
-  return { ok: true };
-}
+          return true;
+        });
 
-async function waitForGenerationComplete(prevTextLen) {
-  const startedAt = Date.now();
-  let started = false;
-  let lastLen = prevTextLen;
-  let stableTicks = 0;
-
-  // فرصت اولیه برای ثبت ارسال پرامپت
-  await sleep(800);
-
-  while (Date.now() - startedAt < GENERATION_MAX_WAIT_MS) {
-    const generating = isAIGenerating();
-    const currLen = (document.body.innerText || "").length;
-
-    if (!started) {
-      if (generating || currLen > prevTextLen + 60) {
-        started = true;
-        lastLen = currLen;
-        stableTicks = 0;
-      } else if (Date.now() - startedAt > GENERATION_START_TIMEOUT_MS) {
-        break;
+        if (valid.length > 0) {
+          return valid[valid.length - 1];
+        }
       }
-    } else {
-      if (generating || currLen !== lastLen) {
-        lastLen = currLen;
-        stableTicks = 0;
+    }
+
+    return null;
+  }
+
+  function insertPromptText(input, text) {
+    input.focus();
+
+    if (input.tagName === "TEXTAREA" || input.tagName === "INPUT") {
+      const proto =
+        input.tagName === "TEXTAREA"
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+
+      if (setter) {
+        setter.call(input, text);
       } else {
-        stableTicks += 1;
-        // ۲ ثانیه بدون تغییر متن و بدون دکمه Stop = اتمام پاسخ
-        if (stableTicks >= 4) break;
+        input.value = text;
+      }
+
+      input.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          composed: true,
+          inputType: "insertText",
+          data: text,
+        })
+      );
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+
+    // Standard path for contenteditable editors (Quill / ProseMirror)
+    let inserted = false;
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(input);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      inserted = document.execCommand("insertText", false, text);
+    } catch {
+      inserted = false;
+    }
+
+    if (!inserted || !getInputText(input).includes(text)) {
+      // Preserve paragraph structure inside ProseMirror/Quill when falling back
+      const targetPara = input.querySelector("p");
+      if (targetPara) {
+        targetPara.textContent = text;
+      } else {
+        input.textContent = text;
+      }
+      input.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          composed: true,
+          inputType: "insertText",
+          data: text,
+        })
+      );
+    }
+  }
+
+  async function triggerSendAction(input, prevContainerCount, maxWaitAttempts = 10) {
+    let sendBtn = null;
+    for (let attempt = 0; attempt < maxWaitAttempts; attempt++) {
+      await sleep(100);
+      sendBtn = findSendButton(input);
+      if (sendBtn) break;
+    }
+
+    if (sendBtn) {
+      sendBtn.click();
+    } else {
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    }
+
+    // Confirm delivery: input cleared, generation started, or a new response container appeared
+    for (let check = 0; check < 8; check++) {
+      await sleep(100);
+      if (isAIGenerating()) return { ok: true };
+      if (getInputText(input).trim().length === 0) return { ok: true };
+      if (getAiMessageContainers().length > prevContainerCount) {
+        return { ok: true };
       }
     }
 
-    await sleep(500);
+    return { ok: false, reason: "send_not_confirmed" };
   }
 
-  await sleep(300);
-}
+  async function sendContinuePrompt(prevContainerCount, promptText) {
+    const input = findChatInput();
+    if (!input) return { ok: false, reason: "input_not_found" };
 
-function performSync(msg, toastPrefix = "") {
-  const { el, label, targetNum } = resolveMatch(msg);
-  console.log("[AI Slide Sync]", {
-    msg,
-    label,
-    matchedText: el ? normalizeText(el.textContent).slice(0, 80) : null,
-  });
-
-  if (el) {
-    scrollToWithOffset(el);
-    highlightElement(el);
-    const preview = normalizeText(el.textContent).slice(0, 44);
-    showToast(`✓ ${toastPrefix}${label} ← «${preview}»`, true);
-  } else {
-    showToast(`پیدا نشد: ${label}`, false);
-  }
-
-  return { el, label, targetNum };
-}
-
-async function maybeAutoContinue(msg, matchedEl, targetNum) {
-  if (!msg.autoContinue) return;
-  if (autoContinueInFlight || isAIGenerating()) return;
-  if (!targetNum) return;
-
-  const { lastMsgEl, maxSlideInLastMsg, usedFallback } = getLastAiSlideStats(
-    msg.mode,
-  );
-  if (maxSlideInLastMsg === null) return;
-
-  // اگر فایل PDF تمام شده و آخرین پیام تا انتهای PDF را پوشش داده، نیازی به «ادامه بده» نیست
-  if (
-    msg.mode !== "printed" &&
-    msg.totalPages &&
-    maxSlideInLastMsg >= msg.totalPages + (Number(msg.offset) || 0)
-  ) {
-    return;
-  }
-
-  // جلوگیری از ارسال تکراری برای همین آخرین اسلاید
-  if (lastTriggeredMaxSlide === maxSlideInLastMsg) return;
-
-  // باید در آخرین پیام هوش مصنوعی باشیم (یا درست ۱ تا ۳ اسلاید از آن جلو زده باشیم)
-  const isInLastMessage =
-    usedFallback || (matchedEl && lastMsgEl && lastMsgEl.contains(matchedEl));
-  const isJustPastLastSlide =
-    !matchedEl &&
-    targetNum > maxSlideInLastMsg &&
-    targetNum - maxSlideInLastMsg <= 3;
-
-  if (!isInLastMessage && !isJustPastLastSlide) return;
-
-  // بررسی رسیدن به ۲ یا ۳ اسلاید آخر پیام
-  const remaining = maxSlideInLastMsg - targetNum;
-  if (remaining > AUTO_CONTINUE_REMAINING) return;
-
-  autoContinueInFlight = true;
-  lastTriggeredMaxSlide = maxSlideInLastMsg;
-
-  const prevTextLen = (document.body.innerText || "").length;
-  const result = await sendContinuePrompt();
-
-  if (!result.ok) {
-    autoContinueInFlight = false;
-
-    // تمام شکست‌ها باید امکان تلاش مجدد داشته باشند
-    lastTriggeredMaxSlide = null;
-
-    if (result.reason === "user_typing") {
-      showToast("باکس چت خالی نیست؛ «ادامه بده» ارسال نشد", false);
-    } else if (result.reason === "input_not_found") {
-      showToast("ورودی چت پیدا نشد؛ تلاش مجدد انجام می‌شود", false);
-    } else {
-      console.warn("[AI Slide Sync] Auto-continue failed:", result.reason);
+    // اگر کاربر خودش در حال نوشتن پیامی است، مزاحمش نشو
+    if (getInputText(input).trim().length > 0) {
+      return { ok: false, reason: "user_typing" };
     }
 
-    return;
+    const finalPrompt = SA.resolveContinuePrompt(promptText);
+    insertPromptText(input, finalPrompt);
+
+    return triggerSendAction(input, prevContainerCount, 10);
   }
 
-  showToast(
-    `در حال ارسال «${AUTO_CONTINUE_PROMPT}» (تا اسلاید ${maxSlideInLastMsg} ترجمه شده)...`,
-    true,
-    "#1565c0",
-  );
+  async function waitForGenerationComplete(isAborted) {
+    const startedAt = Date.now();
+    let started = false;
+    let lastMutationAt = Date.now();
+    let observedChars = 0;
 
-  // کمی بعد از ارسال به اسلاید فعلی برگرد تا هنگام مطالعه صفحه نپرد
-  setTimeout(() => {
-    if (latestSyncMsg) {
+    const observeTarget = document.querySelector("main") || document.body;
+    const observer = new MutationObserver((mutations) => {
+      let delta = 0;
+      for (const m of mutations) {
+        if (m.type === "characterData") {
+          delta += (m.target.nodeValue || "").length > 0 ? 1 : 0;
+        } else if (m.type === "childList" && m.addedNodes.length > 0) {
+          for (const node of m.addedNodes) {
+            if (
+              node.id === "ai-slide-sync-toast" ||
+              node.dataset?.aiSlideSyncUi === "1" ||
+              node.classList?.contains(JUMP_BTN_CLASS)
+            ) {
+              continue;
+            }
+            delta += (node.textContent || "").length;
+          }
+        }
+      }
+      if (delta > 0) {
+        observedChars += delta;
+        lastMutationAt = Date.now();
+      }
+    });
+
+    observer.observe(observeTarget, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+
+    try {
+      await sleep(700);
+
+      while (Date.now() - startedAt < GENERATION_MAX_WAIT_MS) {
+        if (isAborted()) {
+          return { aborted: true };
+        }
+
+        const generating = isAIGenerating();
+        const now = Date.now();
+
+        if (!started) {
+          if (generating || observedChars >= 40) {
+            started = true;
+            lastMutationAt = now;
+          } else if (now - startedAt > GENERATION_START_TIMEOUT_MS) {
+            break;
+          }
+        } else {
+          if (!generating && now - lastMutationAt >= GENERATION_QUIET_MS) {
+            break;
+          }
+        }
+
+        await sleep(500);
+      }
+
+      if (isAborted()) {
+        return { aborted: true };
+      }
+
+      await sleep(300);
+      return { aborted: false };
+    } finally {
+      observer.disconnect();
+    }
+  }
+
+  function performSync(msg, toastPrefix = "") {
+    const { el, label, targetNum } = resolveMatch(msg);
+    debugLog("Sync resolved:", {
+      filePage: msg.filePage,
+      mode: msg.mode,
+      label,
+      found: Boolean(el),
+    });
+
+    if (el) {
+      scrollToWithOffset(el);
+      highlightElement(el);
+      const preview = M.normalizeText(getCleanTextContent(el)).slice(0, 44);
+      showToast(`✓ ${toastPrefix}${label} ← «${preview}»`, true);
+    } else {
+      showToast(`پیدا نشد: ${label}`, false);
+    }
+
+    return { el, label, targetNum };
+  }
+
+  function notifyAutoContinueStatus(payload) {
+    chrome.runtime
+      .sendMessage({
+        type: "AI_AUTO_CONTINUE_STATUS",
+        ...payload,
+      })
+      .catch(() => {});
+  }
+
+  async function maybeAutoContinue(msg, matchedEl, targetNum) {
+    const epoch = conversationEpoch;
+    const isAborted = () =>
+      epoch !== conversationEpoch ||
+      getConversationKey() !== policyState.conversationKey;
+
+    const stats = getLastAiSlideStats(msg.mode);
+    const isInLastMessage = Boolean(
+      !stats.usedFallback &&
+        matchedEl &&
+        stats.lastMsgEl &&
+        stats.lastMsgEl.contains(matchedEl)
+    );
+
+    const decision = AC.evaluateAutoContinue(
+      policyState,
+      {
+        autoContinue: msg.autoContinue,
+        isGenerating: isAIGenerating(),
+        usedFallback: stats.usedFallback,
+        targetNum,
+        maxSlideInLastMsg: stats.maxSlideInLastMsg,
+        totalPages: msg.totalPages,
+        offset: msg.offset,
+        mode: msg.mode,
+        hasMatchedEl: Boolean(matchedEl),
+        isInLastMessage,
+      },
+      {
+        remainingThreshold: AUTO_CONTINUE_REMAINING,
+        maxConsecutive: AUTO_CONTINUE_MAX_CONSECUTIVE,
+        cooldownMs: AUTO_CONTINUE_COOLDOWN_MS,
+        now: Date.now(),
+      }
+    );
+
+    if (!decision.allow) {
+      debugLog("Auto-continue skipped:", decision.reason);
+      return;
+    }
+
+    const maxSlideBefore = stats.maxSlideInLastMsg;
+    const snapshot = AC.markTriggerStarted(
+      policyState,
+      maxSlideBefore,
+      Date.now()
+    );
+
+    const promptText = SA.resolveContinuePrompt(msg.continuePrompt);
+    const shortPromptPreview =
+      promptText.length > 32 ? `${promptText.slice(0, 31)}…` : promptText;
+
+    const result = await sendContinuePrompt(stats.containerCount, promptText);
+    if (isAborted()) return;
+
+    if (!result.ok) {
+      AC.markTriggerAborted(policyState, snapshot);
+
+      if (result.reason === "user_typing") {
+        showToast(`باکس چت خالی نیست؛ «${shortPromptPreview}» ارسال نشد`, false);
+      } else if (result.reason === "input_not_found") {
+        showToast("ورودی چت پیدا نشد؛ تلاش مجدد انجام می‌شود", false);
+      } else if (result.reason === "send_not_confirmed") {
+        showToast(`ارسال «${shortPromptPreview}» تأیید نشد؛ باکس چت را بررسی کنید`, false);
+      }
+      return;
+    }
+
+    notifyAutoContinueStatus({
+      phase: "running",
+      maxSlide: maxSlideBefore,
+    });
+
+    showToast(
+      `در حال ارسال «${shortPromptPreview}» (تا اسلاید ${maxSlideBefore} ترجمه شده)...`,
+      true,
+      "#1565c0"
+    );
+
+    // کمی بعد از ارسال به اسلاید فعلی برگرد تا هنگام مطالعه صفحه نپرد
+    setTimeout(() => {
+      if (isAborted() || !latestSyncMsg) return;
       const { el } = resolveMatch(latestSyncMsg);
       if (el) scrollToWithOffset(el);
+    }, 650);
+
+    let finalSync = null;
+    let madeProgress = null;
+    let maxSlideAfter = null;
+
+    try {
+      const waitRes = await waitForGenerationComplete(isAborted);
+      if (waitRes.aborted || isAborted()) return;
+
+      const afterStats = getLastAiSlideStats(msg.mode);
+      maxSlideAfter = afterStats.maxSlideInLastMsg;
+      const completed = AC.markTriggerCompleted(
+        policyState,
+        maxSlideBefore,
+        maxSlideAfter,
+        Date.now()
+      );
+      madeProgress = completed.madeProgress;
+
+      if (!madeProgress) {
+        debugLog("Auto-continue completed without slide progress; stalled guard active.");
+      }
+
+      if (latestSyncMsg) {
+        finalSync = performSync(latestSyncMsg, "ادامه آماده شد • بازگشت به ");
+      }
+    } finally {
+      notifyAutoContinueStatus({
+        phase: "idle",
+        maxSlide: maxSlideAfter ?? maxSlideBefore,
+        madeProgress,
+        found: finalSync ? Boolean(finalSync.el) : null,
+        label: finalSync?.label || "",
+      });
     }
-  }, 650);
-
-  // منتظر بمان تا هوش مصنوعی ادامه ترجمه را کامل بنویسد
-  await waitForGenerationComplete(prevTextLen);
-  autoContinueInFlight = false;
-
-  // پس از پایان نوشتن، به هر اسلایدی که الان روی PDF هست برگرد
-  if (latestSyncMsg) {
-    performSync(latestSyncMsg, "ادامه آماده شد • بازگشت به ");
   }
-}
 
-chrome.runtime.onMessage.addListener((msg) => {
-  if (msg.type !== "SYNC_TO_PAGE") return;
+  // --- همگام‌سازی دوطرفه (تزریق دکمه ظریف ↗ PDF کنار تیتر اسلایدها) ---
 
-  latestSyncMsg = msg;
-  const { el, targetNum } = performSync(msg);
-  maybeAutoContinue(msg, el, targetNum);
-});
+  function ensureJumpButtonStyles() {
+    if (document.getElementById("ai-slide-sync-styles")) return;
+    const style = document.createElement("style");
+    style.id = "ai-slide-sync-styles";
+    style.dataset.aiSlideSyncUi = "1";
+    style.textContent = [
+      `.${JUMP_BTN_CLASS} {`,
+      "  display: inline-flex;",
+      "  align-items: center;",
+      "  gap: 2px;",
+      "  margin-inline-start: 7px;",
+      "  padding: 1px 6px;",
+      "  font-size: 10.5px;",
+      "  line-height: 1.4;",
+      "  font-family: Tahoma, system-ui, sans-serif;",
+      "  font-weight: 500;",
+      "  color: inherit;",
+      "  background: rgba(120, 144, 156, 0.16);",
+      "  border: 1px solid rgba(120, 144, 156, 0.38);",
+      "  border-radius: 999px;",
+      "  cursor: pointer;",
+      "  opacity: 0.62;",
+      "  vertical-align: middle;",
+      "  user-select: none;",
+      "  -webkit-user-select: none;",
+      "  transition: opacity 0.15s ease, background 0.15s ease, border-color 0.15s ease;",
+      "}",
+      `.${JUMP_BTN_CLASS}:hover {`,
+      "  opacity: 1;",
+      "  background: rgba(33, 150, 243, 0.22);",
+      "  border-color: rgba(66, 165, 245, 0.72);",
+      "}",
+      `.${JUMP_BTN_CLASS}:focus-visible {`,
+      "  outline: 2px solid #42a5f5;",
+      "  outline-offset: 1px;",
+      "  opacity: 1;",
+      "}",
+    ].join("\n");
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function extractHeadingSlideInfo(el) {
+    const cleanText = getCleanTextContent(el);
+    if (!cleanText || cleanText.length > 350) return null;
+
+    const leadingRange = M.extractLeadingSlideRange(cleanText);
+    const inFileNum = M.extractInFileSlideNum(cleanText);
+    const slideNum = leadingRange ? leadingRange.start : inFileNum;
+
+    if (!slideNum) return null;
+    return {
+      slideNum,
+      inFileSlideNum: inFileNum,
+      cleanText,
+    };
+  }
+
+  function attachJumpBadge(headingEl, initialInfo) {
+    if (!headingEl || badgedHeadings.has(headingEl)) return;
+    if (headingEl.querySelector(`.${JUMP_BTN_CLASS}`)) {
+      badgedHeadings.add(headingEl);
+      return;
+    }
+
+    ensureJumpButtonStyles();
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = JUMP_BTN_CLASS;
+    btn.dataset.aiSlideSyncUi = "1";
+    btn.contentEditable = "false";
+    btn.textContent = "↗ PDF";
+    btn.title = `پرش به اسلاید ${initialInfo.slideNum} در نمایشگر PDF`;
+    btn.setAttribute(
+      "aria-label",
+      `پرش به اسلاید ${initialInfo.slideNum} در نمایشگر PDF`
+    );
+
+    // Prevent stealing text selection when clicking the badge
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    btn.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      // Re-read heading text at click time in case digits finished streaming after badge injection
+      const freshInfo = extractHeadingSlideInfo(headingEl) || initialInfo;
+      if (!freshInfo || !freshInfo.slideNum) return;
+
+      btn.title = `پرش به اسلاید ${freshInfo.slideNum} در نمایشگر PDF`;
+
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: "AI_JUMP_TO_SLIDE",
+          slideNum: freshInfo.slideNum,
+          inFileSlideNum: freshInfo.inFileSlideNum,
+          headingPreview: freshInfo.cleanText.slice(0, 80),
+        });
+
+        if (res?.ok) {
+          showToast(`↗ پرش به اسلاید ${freshInfo.slideNum} در نمایشگر PDF`, true);
+        } else {
+          showToast("نمایشگر PDF متصلی برای این تب پیدا نشد", false);
+        }
+      } catch {
+        showToast("ارسال فرمان پرش به نمایشگر PDF ناموفق بود", false);
+      }
+    });
+
+    headingEl.appendChild(btn);
+    badgedHeadings.add(headingEl);
+  }
+
+  function annotateSlideHeadings() {
+    ensureConversationFresh();
+    const containers = getAiMessageContainers();
+    if (containers.length === 0) return;
+
+    const matched = [];
+    for (const root of containers) {
+      const nodes = root.querySelectorAll(SEMANTIC_CANDIDATE_SELECTOR);
+      for (const el of nodes) {
+        if (el.id === "ai-slide-sync-toast") continue;
+        if (el.closest(USER_MESSAGE_SELECTOR)) continue;
+        if (el.closest(EXCLUDED_SELECTOR)) continue;
+        if (badgedHeadings.has(el)) continue;
+
+        const info = extractHeadingSlideInfo(el);
+        if (!info) continue;
+        if (!isVisible(el)) continue;
+
+        matched.push({ el, info });
+      }
+    }
+
+    if (matched.length === 0) return;
+
+    const leafMatches = matched.filter(
+      (entry) =>
+        !matched.some(
+          (other) => other.el !== entry.el && entry.el.contains(other.el)
+        )
+    );
+
+    for (const entry of leafMatches) {
+      const targetHeading =
+        entry.el.closest(BLOCK_TARGET_SELECTOR) || entry.el;
+      if (badgedHeadings.has(targetHeading)) continue;
+
+      const blockInfo = extractHeadingSlideInfo(targetHeading) || entry.info;
+      if (blockInfo) {
+        attachJumpBadge(targetHeading, blockInfo);
+      }
+    }
+  }
+
+  function scheduleHeadingAnnotation() {
+    clearTimeout(badgeAnnotateTimer);
+    badgeAnnotateTimer = setTimeout(() => {
+      try {
+        annotateSlideHeadings();
+      } catch {
+        // Ignore transient DOM mutation errors
+      }
+    }, BADGE_DEBOUNCE_MS);
+  }
+
+  function isOwnUiNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    return Boolean(
+      node.id === "ai-slide-sync-toast" ||
+        node.id === "ai-slide-sync-styles" ||
+        node.dataset?.aiSlideSyncUi === "1" ||
+        node.classList?.contains(JUMP_BTN_CLASS)
+    );
+  }
+
+  function startHeadingBadgeObserver() {
+    const target = document.body || document.documentElement;
+    if (!target) return;
+
+    const observer = new MutationObserver((mutations) => {
+      let relevant = false;
+      for (const m of mutations) {
+        if (m.type === "childList") {
+          for (const node of m.addedNodes) {
+            if (!isOwnUiNode(node)) {
+              relevant = true;
+              break;
+            }
+          }
+        } else if (m.type === "characterData") {
+          if (!isOwnUiNode(m.target?.parentElement)) {
+            relevant = true;
+          }
+        }
+        if (relevant) break;
+      }
+      if (relevant) {
+        scheduleHeadingAnnotation();
+      }
+    });
+
+    observer.observe(target, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+
+    scheduleHeadingAnnotation();
+  }
+
+  // --- درج سریع متن یا تصویر اسلاید در کادر چت ---
+
+  function dataUrlToFile(dataUrl, fileName) {
+    const commaIdx = dataUrl.indexOf(",");
+    if (commaIdx < 0) return null;
+    const header = dataUrl.slice(0, commaIdx);
+    const mimeMatch = header.match(/^data:(image\/(?:png|jpeg|webp));base64$/i);
+    if (!mimeMatch) return null;
+
+    const mime = mimeMatch[1].toLowerCase();
+    const binaryStr = atob(dataUrl.slice(commaIdx + 1));
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i++) {
+      bytes[i] = binaryStr.charCodeAt(i);
+    }
+    return new File([bytes], fileName || "slide.png", { type: mime });
+  }
+
+  function countComposerAttachments(root) {
+    if (!root) return 0;
+    const attachmentSelector = [
+      "img[src^='blob:']",
+      "img[src^='data:image/']",
+      "[data-testid*='attachment' i]",
+      "[data-testid*='image' i]",
+      "[data-testid*='file' i]",
+      "[class*='attachment']",
+      "[class*='thumbnail']",
+      "[class*='preview']",
+      "button[aria-label*='Remove' i]",
+      "button[aria-label*='حذف']",
+    ].join(", ");
+    try {
+      return root.querySelectorAll(attachmentSelector).length;
+    } catch {
+      return 0;
+    }
+  }
+
+  async function insertSlideContent(payload) {
+    const input = findChatInput();
+    if (!input) {
+      return { ok: false, fallbackNeeded: true, reason: "input_not_found" };
+    }
+
+    const prevContainers = getAiMessageContainers().length;
+
+    if (payload.kind === "text") {
+      const existing = getInputText(input).trim();
+      const textToInsert = existing
+        ? `${existing}\n\n${payload.text}`
+        : payload.text;
+
+      insertPromptText(input, textToInsert);
+      await sleep(120);
+
+      const insertedOk = getInputText(input).trim().length > 0;
+      if (!insertedOk) {
+        return { ok: false, fallbackNeeded: true, reason: "text_insert_failed" };
+      }
+
+      if (payload.autoSend) {
+        const sendRes = await triggerSendAction(input, prevContainers, 12);
+        if (sendRes.ok) {
+          showToast("متن اسلاید به چت ارسال شد", true);
+          return { ok: true, inserted: true, autoSent: true };
+        }
+        showToast("متن اسلاید درج شد (ارسال خودکار تأیید نشد)", false);
+        return { ok: true, inserted: true, autoSent: false };
+      }
+
+      showToast("متن اسلاید در کادر چت درج شد", true);
+      return { ok: true, inserted: true, autoSent: false };
+    }
+
+    // kind === "image"
+    const file = dataUrlToFile(payload.dataUrl, payload.fileName);
+    if (!file) {
+      return { ok: false, fallbackNeeded: true, reason: "invalid_image_data" };
+    }
+
+    const composerRoot = getComposerActionRoot(input) || document.body;
+    const beforeAttachCount = countComposerAttachments(composerRoot);
+
+    input.focus();
+    let attached = false;
+
+    // Attempt 1: DataTransfer + ClipboardEvent('paste')
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const pasteEvent = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      input.dispatchEvent(pasteEvent);
+
+      for (let i = 0; i < 6; i++) {
+        await sleep(100);
+        if (countComposerAttachments(composerRoot) > beforeAttachCount) {
+          attached = true;
+          break;
+        }
+      }
+    } catch {
+      attached = false;
+    }
+
+    // Attempt 2: File input fallback inside composer/document
+    if (!attached) {
+      const fileInputs = Array.from(
+        (composerRoot || document).querySelectorAll('input[type="file"]')
+      );
+      const targetFileInput =
+        fileInputs.find((el) => /image|\*/i.test(el.accept || "")) ||
+        fileInputs[0] ||
+        document.querySelector('input[type="file"][accept*="image"]');
+
+      if (targetFileInput) {
+        try {
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          targetFileInput.files = dt.files;
+          targetFileInput.dispatchEvent(new Event("change", { bubbles: true }));
+
+          for (let i = 0; i < 6; i++) {
+            await sleep(100);
+            if (countComposerAttachments(composerRoot) > beforeAttachCount) {
+              attached = true;
+              break;
+            }
+          }
+        } catch {
+          attached = false;
+        }
+      }
+    }
+
+    if (!attached) {
+      return { ok: false, fallbackNeeded: true, reason: "paste_not_supported" };
+    }
+
+    if (payload.caption) {
+      insertPromptText(input, payload.caption);
+    }
+
+    if (payload.autoSend) {
+      const sendRes = await triggerSendAction(input, prevContainers, 25);
+      if (sendRes.ok) {
+        showToast("تصویر اسلاید به چت ارسال شد", true);
+        return { ok: true, inserted: true, autoSent: true };
+      }
+      showToast("تصویر اسلاید درج شد (ارسال خودکار تأیید نشد)", false);
+      return { ok: true, inserted: true, autoSent: false };
+    }
+
+    showToast("تصویر اسلاید در کادر چت درج شد", true);
+    return { ok: true, inserted: true, autoSent: false };
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!sender || sender.id !== chrome.runtime.id) return false;
+    if (!msg || typeof msg !== "object") return false;
+
+    if (msg.type === "SYNC_TO_PAGE") {
+      const parsed = V.validatePageChangedMessage(msg);
+      if (!parsed.ok) {
+        sendResponse({ ok: false, reason: parsed.reason });
+        return false;
+      }
+
+      ensureConversationFresh();
+
+      const payload = parsed.data;
+      if (payload.userInitiated) {
+        AC.recordManualPageTurn(policyState, payload.filePage);
+      }
+
+      latestSyncMsg = payload;
+      const { el, label, targetNum } = performSync(payload);
+      scheduleHeadingAnnotation();
+      maybeAutoContinue(payload, el, targetNum).catch(() => {});
+
+      sendResponse({
+        ok: true,
+        found: Boolean(el),
+        label,
+        targetNum,
+        platform: getPlatform(),
+      });
+      return false;
+    }
+
+    if (msg.type === "INSERT_SLIDE_CONTENT") {
+      const parsed = SA.validateSendSlideMessage(msg);
+      if (!parsed.ok) {
+        sendResponse({
+          ok: false,
+          fallbackNeeded: false,
+          reason: parsed.reason,
+        });
+        return false;
+      }
+
+      insertSlideContent(parsed.data)
+        .then((res) => sendResponse(res))
+        .catch(() =>
+          sendResponse({
+            ok: false,
+            fallbackNeeded: true,
+            reason: "insert_error",
+          })
+        );
+      return true;
+    }
+
+    return false;
+  });
+
+  startHeadingBadgeObserver();
+})();
