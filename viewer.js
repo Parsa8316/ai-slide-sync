@@ -907,6 +907,7 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
         userInitiated,
         force,
         fileKey: currentStorageKey,
+        fileName: String(fileNameEl.textContent || "").slice(0, 240),
       });
 
       if (!resp || !resp.ok) {
@@ -941,6 +942,18 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
 
       if (resp.autoContinueRunning) {
         setSyncStatus("auto_continue", `${targetLabel} • در حال Auto-continue`);
+        return;
+      }
+
+      if (
+        resp.probeResult?.attachmentNameMatch === true &&
+        resp.syncResult &&
+        resp.syncResult.found === false
+      ) {
+        setSyncStatus(
+          "connected_found",
+          `${targetLabel} • فایل PDF شناسایی شد؛ تیتر این اسلاید هنوز در پاسخ وجود ندارد`
+        );
         return;
       }
 
@@ -1834,8 +1847,9 @@ autoContinueToggle.addEventListener("change", () => {
   chrome.storage.local
     .set({ autoContinue: autoContinueToggle.checked })
     .catch(() => {});
-  if (pdfDoc && autoContinueToggle.checked) {
-    notifyAI(currentPage, lastPrintedPage, { userInitiated: true, force: true });
+  // Send both ON and OFF transitions so the content script can cancel retries.
+  if (pdfDoc) {
+    notifyAI(currentPage, lastPrintedPage, { userInitiated: false, force: true });
   }
 });
 

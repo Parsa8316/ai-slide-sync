@@ -10,6 +10,7 @@ function createMockBackgroundHarness({
   initialLocalStorage = {},
   initialSessionStorage = {},
   initialTabs = [],
+  onTabMessage = null,
 } = {}) {
   const EXT_ID = "test-ext-id";
   const localStore = { ...initialLocalStorage };
@@ -125,6 +126,9 @@ function createMockBackgroundHarness({
       },
       sendMessage: async (tabId, payload) => {
         calls.tabsSendMessage.push({ tabId, payload });
+        if (typeof onTabMessage === "function") {
+          return onTabMessage(tabId, payload, tabs.get(tabId));
+        }
         return { ok: true, found: true };
       },
       onActivated: {
@@ -191,6 +195,106 @@ function createMockBackgroundHarness({
   };
 }
 
+test("Auto mode probes multiple AI chats and picks the chat containing this PDF", async () => {
+  const viewerUrl = "chrome-extension://test-ext-id/viewer.html?file=file%3A%2F%2F%2Fslides.pdf";
+  const h = createMockBackgroundHarness({
+    initialTabs: [
+      { id: 2, active: false, url: "https://gemini.google.com/app/1", title: "PDF study - Gemini" },
+      { id: 3, active: true, url: "https://chatgpt.com/c/2", title: "Other chat - ChatGPT" },
+      { id: 50, active: false, url: viewerUrl, title: "slides.pdf" },
+    ],
+    onTabMessage: async (tabId, payload) => {
+      if (payload.type === "PROBE_SYNC_TO_PAGE") {
+        // Tab 3 is active but only has a coincidental slide number. Tab 2 has the PDF.
+        return tabId === 2
+          ? { ok: true, found: true, isInLastMessage: true, exact: true, attachmentNameMatch: true }
+          : { ok: true, found: true, isInLastMessage: true, exact: true, attachmentNameMatch: false };
+      }
+      if (payload.type === "SYNC_TO_PAGE") return { ok: true, found: true, label: "اسلاید ۵" };
+      return { ok: true };
+    },
+  });
+
+  await h.listeners.onTabActivated[0]({ tabId: 3 });
+  const resp = await h.dispatchMessage(
+    {
+      type: "PDF_PAGE_CHANGED",
+      filePage: 5,
+      printedPage: null,
+      totalPages: 20,
+      autoContinue: true,
+      mode: "slide_prefix",
+      offset: 0,
+      userInitiated: true,
+      fileKey: "pdf-a-key",
+      fileName: "Algorithms.pdf",
+    },
+    { id: h.EXT_ID, url: viewerUrl, tab: { id: 50 } }
+  );
+
+  assert.equal(resp.ok, true);
+  assert.equal(resp.targetTabId, 2);
+  assert.equal(resp.selectionReason, "pdf_name_and_slide_match");
+  const probes = h.calls.tabsSendMessage.filter((c) => c.payload.type === "PROBE_SYNC_TO_PAGE");
+  const actualSyncs = h.calls.tabsSendMessage.filter((c) => c.payload.type === "SYNC_TO_PAGE");
+  assert.equal(probes.length, 2);
+  assert.equal(actualSyncs.length, 1);
+  assert.equal(actualSyncs[0].tabId, 2);
+});
+
+test("Auto binding stays attached to its own PDF and is not reused for a different file", async () => {
+  const viewerUrl = "chrome-extension://test-ext-id/viewer.html?file=file%3A%2F%2F%2Fslides.pdf";
+  let phase = 0;
+  const h = createMockBackgroundHarness({
+    initialTabs: [
+      { id: 2, active: false, url: "https://gemini.google.com/app/1", title: "PDF A - Gemini" },
+      { id: 3, active: true, url: "https://chatgpt.com/c/2", title: "PDF B - ChatGPT" },
+      { id: 50, active: false, url: viewerUrl, title: "slides.pdf" },
+    ],
+    onTabMessage: async (tabId, payload) => {
+      if (payload.type === "PROBE_SYNC_TO_PAGE") {
+        if (phase === 0) {
+          return tabId === 2
+            ? { ok: true, found: true, isInLastMessage: true, exact: true, attachmentNameMatch: true }
+            : { ok: true, found: true, isInLastMessage: true, exact: true, attachmentNameMatch: false };
+        }
+        return { ok: true, found: true, isInLastMessage: true, exact: true, attachmentNameMatch: false };
+      }
+      if (payload.type === "SYNC_TO_PAGE") return { ok: true, found: true };
+      return { ok: true };
+    },
+  });
+
+  await h.listeners.onTabActivated[0]({ tabId: 3 });
+
+  const sendPage = (fileKey, filePage) => h.dispatchMessage(
+    {
+      type: "PDF_PAGE_CHANGED",
+      filePage,
+      printedPage: null,
+      totalPages: 40,
+      autoContinue: true,
+      mode: "slide_prefix",
+      offset: 0,
+      userInitiated: true,
+      fileKey,
+      fileName: fileKey === "pdf-a" ? "Algorithms.pdf" : "Networks.pdf",
+    },
+    { id: h.EXT_ID, url: viewerUrl, tab: { id: 50 } }
+  );
+
+  const firstPdf = await sendPage("pdf-a", 5);
+  assert.equal(firstPdf.targetTabId, 2);
+
+  phase = 1;
+  const samePdfAgain = await sendPage("pdf-a", 6);
+  assert.equal(samePdfAgain.targetTabId, 2, "same PDF should retain its resolved AI tab");
+
+  phase = 2;
+  const differentPdf = await sendPage("pdf-b", 5);
+  assert.equal(differentPdf.targetTabId, 3, "a different PDF must not inherit the previous binding");
+});
+
 test("background.js works without 'tabs' permission: queries AI tabs and delivers to ONE target tab", async () => {
   const h = createMockBackgroundHarness({
     initialTabs: [
@@ -221,9 +325,16 @@ test("background.js works without 'tabs' permission: queries AI tabs and deliver
 
   assert.equal(resp.ok, true);
   assert.equal(resp.targetTabId, 2);
-  // MUST send ONLY to Gemini (tab 2), NEVER to unrelated Claude (tab 3)!
-  assert.equal(h.calls.tabsSendMessage.length, 1);
-  assert.equal(h.calls.tabsSendMessage[0].tabId, 2);
+  // Probe all open AI tabs without side effects, then deliver exactly one real sync.
+  const probeCalls = h.calls.tabsSendMessage.filter(
+    (call) => call.payload?.type === "PROBE_SYNC_TO_PAGE"
+  );
+  const syncCalls = h.calls.tabsSendMessage.filter(
+    (call) => call.payload?.type === "SYNC_TO_PAGE"
+  );
+  assert.equal(probeCalls.length, 2);
+  assert.equal(syncCalls.length, 1);
+  assert.equal(syncCalls[0].tabId, 2);
 });
 
 test("background.js rejects untrusted content-script senders and invalid payloads", async () => {

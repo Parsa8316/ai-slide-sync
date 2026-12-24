@@ -279,6 +279,10 @@
 
     const fileKey =
       typeof msg.fileKey === "string" ? msg.fileKey.slice(0, 128) : null;
+    const fileName =
+      typeof msg.fileName === "string"
+        ? msg.fileName.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 240)
+        : "";
 
     let continuePrompt = "ادامه بده";
     if (typeof msg.continuePrompt === "string") {
@@ -305,12 +309,17 @@
         force: Boolean(msg.force),
         targetTabId,
         fileKey,
+        fileName,
       },
     };
   }
 
   function buildSyncSignature(payload) {
     return JSON.stringify({
+      // A sync from PDF A must never be deduplicated against PDF B merely
+      // because both happen to be on the same numbered page.
+      fileKey: payload.fileKey ?? null,
+      fileName: payload.fileName ?? "",
       filePage: payload.filePage ?? null,
       printedPage: payload.printedPage ?? null,
       totalPages: payload.totalPages ?? null,
@@ -319,6 +328,7 @@
       autoContinue: Boolean(payload.autoContinue),
     });
   }
+
 
   function selectTargetAiTab({
     aiTabs,
@@ -333,14 +343,16 @@
       if (explicit) return explicit;
     }
 
-    if (lastActiveAiTabId !== null) {
-      const recent = aiTabs.find((t) => t && t.id === lastActiveAiTabId);
-      if (recent) return recent;
-    }
-
+    // A viewer's previously resolved tab is more stable than whichever AI tab
+    // the user happened to focus most recently.
     if (boundAiTabId !== null) {
       const bound = aiTabs.find((t) => t && t.id === boundAiTabId);
       if (bound) return bound;
+    }
+
+    if (lastActiveAiTabId !== null) {
+      const recent = aiTabs.find((t) => t && t.id === lastActiveAiTabId);
+      if (recent) return recent;
     }
 
     return aiTabs.find((t) => t && t.active) || aiTabs[0];

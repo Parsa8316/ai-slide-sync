@@ -2,12 +2,14 @@
 importScripts(
   "src/shared/validation.js",
   "src/shared/tab-binding.js",
-  "src/shared/slide-actions.js"
+  "src/shared/slide-actions.js",
+  "src/shared/ai-tab-ranking.js"
 );
 
 const V = globalThis.AISlideSyncValidation;
 const TB = globalThis.AISlideSyncTabBinding;
 const SA = globalThis.AISlideSyncSlideActions;
+const AR = globalThis.AISlideSyncAiTabRanking;
 const VIEWER_URL = chrome.runtime.getURL("viewer.html");
 const SESSION_STATE_KEY = "aiSlideSyncSessionV2";
 
@@ -364,6 +366,34 @@ async function handleSetTargetTab(msg, sender) {
   return buildViewerSnapshot(viewerTabId, aiTabs, session);
 }
 
+async function probeAllAiTabs(aiTabs, payload) {
+  const probeMessage = {
+    type: "PROBE_SYNC_TO_PAGE",
+    filePage: payload.filePage,
+    printedPage: payload.printedPage,
+    totalPages: payload.totalPages,
+    mode: payload.mode,
+    offset: payload.offset,
+    fileKey: payload.fileKey,
+    fileName: payload.fileName,
+  };
+
+  return Promise.all(
+    aiTabs.map(async (tab) => {
+      try {
+        const probe = await chrome.tabs.sendMessage(tab.id, probeMessage);
+        return {
+          tab,
+          probe: probe && typeof probe === "object" ? probe : null,
+        };
+      } catch {
+        // A tab may still be loading or may not have the current content script.
+        return { tab, probe: null };
+      }
+    })
+  );
+}
+
 async function handlePdfPageChanged(rawMsg, sender) {
   if (!V.isTrustedViewerSender(sender, chrome.runtime.id, VIEWER_URL)) {
     return { ok: false, reason: "untrusted_sender" };
@@ -389,37 +419,91 @@ async function handlePdfPageChanged(rawMsg, sender) {
       : null
   );
 
-  const resolved = TB.resolveTargetForViewer({
-    binding,
-    aiTabs,
-    lastActiveAiTabId: session.lastActiveAiTabId,
-    requestedTabId: payload.targetTabId,
-  });
+  let target = null;
+  let selectedProbe = null;
+  let selectionReason = "fallback";
 
-  if (!resolved.ok || !resolved.target) {
-    if (
-      viewerTabId !== null &&
-      binding.mode === "pinned" &&
-      resolved.reason === "pinned_tab_closed" &&
-      !binding.disconnected
-    ) {
-      await updateSessionState((state) => {
-        const b = TB.normalizeBinding(
-          state.bindingsByViewerTab[String(viewerTabId)]
-        );
-        b.disconnected = true;
-        b.disconnectedReason = "pinned_tab_closed";
-        state.bindingsByViewerTab[String(viewerTabId)] = b;
-      });
-    }
-    return {
-      ok: false,
-      reason: resolved.reason || "no_ai_tab",
+  // Pinned mode is an explicit user choice and must never silently fail over.
+  // Auto mode probes all open AI tabs without scrolling, typing, or sending.
+  if (binding.mode === "pinned" || payload.targetTabId !== null) {
+    const resolved = TB.resolveTargetForViewer({
       binding,
-    };
+      aiTabs,
+      lastActiveAiTabId: session.lastActiveAiTabId,
+      requestedTabId: payload.targetTabId,
+    });
+
+    if (!resolved.ok || !resolved.target) {
+      if (
+        viewerTabId !== null &&
+        binding.mode === "pinned" &&
+        resolved.reason === "pinned_tab_closed" &&
+        !binding.disconnected
+      ) {
+        await updateSessionState((state) => {
+          const b = TB.normalizeBinding(
+            state.bindingsByViewerTab[String(viewerTabId)]
+          );
+          b.disconnected = true;
+          b.disconnectedReason = "pinned_tab_closed";
+          state.bindingsByViewerTab[String(viewerTabId)] = b;
+        });
+      }
+      return {
+        ok: false,
+        reason: resolved.reason || "no_ai_tab",
+        binding,
+      };
+    }
+
+    target = resolved.target;
+    selectionReason = binding.mode === "pinned" ? "pinned" : "explicit_target";
+  } else {
+    const probes = await probeAllAiTabs(aiTabs, payload);
+    const boundTabForThisPdf =
+      payload.fileKey && binding.lastResolvedFileKey === payload.fileKey
+        ? binding.lastResolvedAiTabId
+        : null;
+    const ranked = AR.pickBestProbeCandidate(probes, {
+      boundTabId: boundTabForThisPdf,
+      lastActiveAiTabId: session.lastActiveAiTabId,
+    });
+
+    if (ranked) {
+      target = ranked.tab;
+      selectedProbe = ranked.probe;
+      selectionReason = ranked.reason;
+    } else {
+      // If no content/filename evidence exists yet, preserve the viewer's own
+      // previous binding before falling back to the last focused AI tab.
+      const fallbackBinding = {
+        ...binding,
+        lastResolvedAiTabId: boundTabForThisPdf,
+      };
+      const resolved = TB.resolveTargetForViewer({
+        binding: fallbackBinding,
+        aiTabs,
+        lastActiveAiTabId: session.lastActiveAiTabId,
+      });
+      if (!resolved.ok || !resolved.target) {
+        return {
+          ok: false,
+          reason: resolved.reason || "no_ai_tab",
+          binding,
+          probedTabs: probes.length,
+        };
+      }
+      target = resolved.target;
+      selectionReason = boundTabForThisPdf === target.id
+        ? "previous_viewer_binding_for_same_pdf"
+        : "recent_active_fallback";
+    }
   }
 
-  const target = resolved.target;
+  if (!target) {
+    return { ok: false, reason: "no_ai_tab", binding };
+  }
+
   const signature = V.buildSyncSignature(payload);
   const prevSig = session.lastDeliveredByTab[String(target.id)];
   const autoContinueRunning = Boolean(
@@ -434,6 +518,8 @@ async function handlePdfPageChanged(rawMsg, sender) {
       targetSummary: TB.formatAiTabSummary(target),
       platform: V.getPlatformFromUrl(target.url),
       autoContinueRunning,
+      selectionReason,
+      probeResult: selectedProbe,
     };
   }
 
@@ -448,6 +534,7 @@ async function handlePdfPageChanged(rawMsg, sender) {
     offset: payload.offset,
     userInitiated: payload.userInitiated,
     fileKey: payload.fileKey,
+    fileName: payload.fileName,
   };
 
   try {
@@ -459,6 +546,7 @@ async function handlePdfPageChanged(rawMsg, sender) {
           state.bindingsByViewerTab[String(viewerTabId)]
         );
         nextBinding.lastResolvedAiTabId = target.id;
+        nextBinding.lastResolvedFileKey = payload.fileKey || null;
         state.bindingsByViewerTab[String(viewerTabId)] = nextBinding;
       }
     });
@@ -471,6 +559,8 @@ async function handlePdfPageChanged(rawMsg, sender) {
       platform: V.getPlatformFromUrl(target.url),
       syncResult: syncResult || null,
       autoContinueRunning,
+      selectionReason,
+      probeResult: selectedProbe,
     };
   } catch (err) {
     return {
@@ -478,9 +568,11 @@ async function handlePdfPageChanged(rawMsg, sender) {
       targetTabId: target.id,
       targetSummary: TB.formatAiTabSummary(target),
       reason: err?.message || "message_delivery_failed",
+      selectionReason,
     };
   }
 }
+
 
 async function handleAutoContinueStatus(rawMsg, sender) {
   if (!sender || sender.id !== chrome.runtime.id) {

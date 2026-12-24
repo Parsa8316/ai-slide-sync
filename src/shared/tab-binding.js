@@ -30,6 +30,7 @@
       disconnected: false,
       disconnectedReason: null,
       lastResolvedAiTabId: null,
+      lastResolvedFileKey: null,
     };
   }
 
@@ -47,6 +48,10 @@
       Number.isSafeInteger(raw.lastResolvedAiTabId)
         ? raw.lastResolvedAiTabId
         : null;
+    const lastResolvedFileKey =
+      typeof raw.lastResolvedFileKey === "string"
+        ? raw.lastResolvedFileKey.slice(0, 128)
+        : null;
 
     return {
       mode,
@@ -57,6 +62,7 @@
           ? raw.disconnectedReason
           : null,
       lastResolvedAiTabId,
+      lastResolvedFileKey,
     };
   }
 
@@ -77,6 +83,7 @@
           disconnected: false,
           disconnectedReason: null,
           lastResolvedAiTabId: targetAiTabId,
+          lastResolvedFileKey: null,
         },
       };
     }
@@ -180,6 +187,7 @@
 
       if (binding.lastResolvedAiTabId === closedTabId) {
         binding.lastResolvedAiTabId = null;
+        binding.lastResolvedFileKey = null;
         changed = true;
       }
 

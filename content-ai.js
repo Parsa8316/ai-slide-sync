@@ -83,7 +83,19 @@
   const BLOCK_TARGET_SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, [role='heading']";
 
   let latestSyncMsg = null;
+  let autoContinueRetryTimer = null;
+  let autoContinueRetryKey = "";
+  let autoContinueRetryDeadline = 0;
+  let autoContinueRetryNoticeShown = false;
   let conversationEpoch = 0;
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (
+      areaName === "local" &&
+      (changes.autoContinue?.newValue === false || changes.syncEnabled?.newValue === false)
+    ) {
+      clearAutoContinueRetry();
+    }
+  });
   const policyState = AC.createPolicyState(getConversationKey());
   const highlightStateMap = new WeakMap();
   const badgedHeadings = new WeakSet();
@@ -131,6 +143,7 @@
   function ensureConversationFresh() {
     const changed = AC.syncConversationKey(policyState, getConversationKey());
     if (changed) {
+      clearAutoContinueRetry();
       conversationEpoch += 1;
       latestSyncMsg = null;
       debugLog("Conversation changed; reset Auto-continue policy state.");
@@ -966,8 +979,11 @@
     const input = findChatInput();
     if (!input) return { ok: false, reason: "input_not_found" };
 
-    // اگر کاربر خودش در حال نوشتن پیامی است، مزاحمش نشو
-    if (getInputText(input).trim().length > 0) {
+    // Never append Auto-continue to a user's text OR an unsent image/file attachment.
+    const composerRoot = getComposerActionRoot(input) || input.parentElement;
+    const hasPendingText = getInputText(input).trim().length > 0;
+    const hasPendingAttachment = countComposerAttachments(composerRoot) > 0;
+    if (hasPendingText || hasPendingAttachment) {
       return { ok: false, reason: "user_typing" };
     }
 
@@ -986,11 +1002,11 @@
     const observeTarget = document.querySelector("main") || document.body;
     const observer = new MutationObserver((mutations) => {
       let delta = 0;
-      for (const m of mutations) {
-        if (m.type === "characterData") {
-          delta += (m.target.nodeValue || "").length > 0 ? 1 : 0;
-        } else if (m.type === "childList" && m.addedNodes.length > 0) {
-          for (const node of m.addedNodes) {
+      for (const mutation of mutations) {
+        if (mutation.type === "characterData") {
+          delta += Math.max(1, (mutation.target.nodeValue || "").length);
+        } else if (mutation.type === "childList" && mutation.addedNodes.length > 0) {
+          for (const node of mutation.addedNodes) {
             if (
               node.id === "ai-slide-sync-toast" ||
               node.dataset?.aiSlideSyncUi === "1" ||
@@ -1019,7 +1035,7 @@
 
       while (Date.now() - startedAt < GENERATION_MAX_WAIT_MS) {
         if (isAborted()) {
-          return { aborted: true };
+          return { aborted: true, started, timedOut: false };
         }
 
         const generating = isAIGenerating();
@@ -1032,24 +1048,117 @@
           } else if (now - startedAt > GENERATION_START_TIMEOUT_MS) {
             break;
           }
-        } else {
-          if (!generating && now - lastMutationAt >= GENERATION_QUIET_MS) {
-            break;
-          }
+        } else if (!generating && now - lastMutationAt >= GENERATION_QUIET_MS) {
+          break;
         }
 
         await sleep(500);
       }
 
       if (isAborted()) {
-        return { aborted: true };
+        return { aborted: true, started, timedOut: false };
       }
 
+      const timedOut = Date.now() - startedAt >= GENERATION_MAX_WAIT_MS;
       await sleep(300);
-      return { aborted: false };
+      return { aborted: false, started, timedOut };
     } finally {
       observer.disconnect();
     }
+  }
+
+
+  function findPdfFilenameMatch(fileName) {
+    const normalizedName = M.normalizeText(fileName).toLowerCase();
+    if (!normalizedName || normalizedName.length < 5) return false;
+
+    const baseName = normalizedName.replace(/\.[a-z0-9]{1,8}$/i, "");
+    const tokens = [normalizedName];
+    if (baseName.length >= 5 && baseName !== normalizedName) tokens.push(baseName);
+
+    const selector = [
+      USER_MESSAGE_SELECTOR,
+      '[data-testid*="attachment" i]',
+      '[data-testid*="file" i]',
+      '[class*="attachment" i]',
+      '[aria-label*=".pdf" i]',
+      '[title*=".pdf" i]',
+    ].join(", ");
+
+    let nodes = [];
+    try {
+      nodes = Array.from(document.querySelectorAll(selector));
+    } catch {
+      return false;
+    }
+
+    for (const node of nodes) {
+      if (!isVisible(node)) continue;
+      const pieces = [
+        getCleanTextContent(node),
+        node.getAttribute("aria-label") || "",
+        node.getAttribute("title") || "",
+        node.getAttribute("data-filename") || "",
+        node.getAttribute("data-file-name") || "",
+      ];
+      try {
+        const descendants = node.querySelectorAll(
+          "[aria-label], [title], [data-filename], [data-file-name]"
+        );
+        for (let i = 0; i < Math.min(descendants.length, 40); i++) {
+          const child = descendants[i];
+          pieces.push(
+            child.getAttribute("aria-label") || "",
+            child.getAttribute("title") || "",
+            child.getAttribute("data-filename") || "",
+            child.getAttribute("data-file-name") || ""
+          );
+        }
+      } catch {
+        // Ignore inaccessible attachment metadata.
+      }
+      const haystack = M.normalizeText(pieces.join(" ")).toLowerCase();
+      if (tokens.some((token) => haystack.includes(token))) return true;
+    }
+    return false;
+  }
+
+  function probeSyncToPage(payload) {
+    const match = resolveMatch(payload);
+    const stats = getLastAiSlideStats(payload.mode);
+    const trustedMatch = Boolean(match.el && !stats.usedFallback);
+    const matchedText = match.el
+      ? M.normalizeText(getCleanTextContent(match.el)).slice(0, 160)
+      : "";
+
+    let exact = false;
+    if (trustedMatch && match.targetNum !== null) {
+      if (payload.mode === "in_file") {
+        exact = M.matchInFileLabel(matchedText, match.targetNum);
+      } else if (payload.mode === "printed") {
+        exact =
+          M.matchInFileLabel(matchedText, match.targetNum) ||
+          M.matchSlidePrefix(matchedText, match.targetNum).exact;
+      } else {
+        exact = M.matchSlidePrefix(matchedText, match.targetNum).exact;
+      }
+    }
+
+    return {
+      ok: true,
+      found: trustedMatch,
+      rawFound: Boolean(match.el),
+      exact,
+      isInLastMessage: Boolean(
+        trustedMatch && stats.lastMsgEl && stats.lastMsgEl.contains(match.el)
+      ),
+      attachmentNameMatch: findPdfFilenameMatch(payload.fileName),
+      isGenerating: isAIGenerating(),
+      maxSlideInLastMsg: stats.maxSlideInLastMsg,
+      matchedText,
+      conversationKey: getConversationKey(),
+      platform: getPlatform(),
+    };
   }
 
   function performSync(msg, toastPrefix = "") {
@@ -1073,6 +1182,7 @@
     return { el, label, targetNum };
   }
 
+
   function notifyAutoContinueStatus(payload) {
     chrome.runtime
       .sendMessage({
@@ -1082,7 +1192,92 @@
       .catch(() => {});
   }
 
+  function clearAutoContinueRetry() {
+    if (autoContinueRetryTimer !== null) {
+      clearTimeout(autoContinueRetryTimer);
+    }
+    autoContinueRetryTimer = null;
+    autoContinueRetryKey = "";
+    autoContinueRetryDeadline = 0;
+    autoContinueRetryNoticeShown = false;
+  }
+
+  function scheduleAutoContinueRetry(msg, reason) {
+    if (!msg || msg.autoContinue !== true) {
+      clearAutoContinueRetry();
+      return;
+    }
+
+    const conversationKey = getConversationKey();
+    const fileKey = String(msg.fileKey || "");
+    const retryKey = `${conversationKey}::${fileKey}`;
+
+    if (autoContinueRetryKey !== retryKey) {
+      clearAutoContinueRetry();
+      autoContinueRetryKey = retryKey;
+      autoContinueRetryDeadline = Date.now() + GENERATION_MAX_WAIT_MS;
+    }
+
+    if (autoContinueRetryTimer !== null) return;
+
+    if (!autoContinueRetryNoticeShown) {
+      const notice =
+        reason === "user_typing"
+          ? "کادر چت متن یا پیوستِ ارسال‌نشده دارد؛ Auto-continue پس از ارسال یا حذف آن دوباره بررسی می‌شود."
+          : "پاسخ هوش مصنوعی هنوز کامل نشده؛ Auto-continue پس از پایان پاسخ دوباره بررسی می‌شود.";
+      showToast(notice, false);
+      autoContinueRetryNoticeShown = true;
+    }
+
+    autoContinueRetryTimer = setTimeout(() => {
+      autoContinueRetryTimer = null;
+
+      if (Date.now() >= autoContinueRetryDeadline) {
+        clearAutoContinueRetry();
+        showToast("Auto-continue به‌دلیل آماده‌نشدن کادر چت یا پاسخ، متوقف شد.", false);
+        return;
+      }
+
+      const current = latestSyncMsg;
+      if (
+        conversationKey !== getConversationKey() ||
+        !current ||
+        current.autoContinue !== true ||
+        String(current.fileKey || "") !== fileKey
+      ) {
+        clearAutoContinueRetry();
+        return;
+      }
+
+      const input = findChatInput();
+      const composerRoot = input
+        ? getComposerActionRoot(input) || input.parentElement
+        : null;
+      const hasPendingAttachment =
+        Boolean(input) && countComposerAttachments(composerRoot) > 0;
+      if (
+        isAIGenerating() ||
+        !input ||
+        getInputText(input).trim().length > 0 ||
+        hasPendingAttachment
+      ) {
+        scheduleAutoContinueRetry(current, reason);
+        return;
+      }
+
+      const resolved = resolveMatch(current);
+      maybeAutoContinue(current, resolved.el, resolved.targetNum).catch((error) => {
+        debugLog("Auto-continue retry failed:", error);
+      });
+    }, 1000);
+  }
+
   async function maybeAutoContinue(msg, matchedEl, targetNum) {
+    if (!msg || msg.autoContinue !== true) {
+      clearAutoContinueRetry();
+      return;
+    }
+
     const epoch = conversationEpoch;
     const isAborted = () =>
       epoch !== conversationEpoch ||
@@ -1119,10 +1314,16 @@
     );
 
     if (!decision.allow) {
+      if (decision.reason === "ai_generating") {
+        scheduleAutoContinueRetry(msg, "ai_generating");
+      } else if (decision.reason !== "in_flight") {
+        clearAutoContinueRetry();
+      }
       debugLog("Auto-continue skipped:", decision.reason);
       return;
     }
 
+    clearAutoContinueRetry();
     const maxSlideBefore = stats.maxSlideInLastMsg;
     const snapshot = AC.markTriggerStarted(
       policyState,
@@ -1134,34 +1335,46 @@
     const shortPromptPreview =
       promptText.length > 32 ? `${promptText.slice(0, 31)}…` : promptText;
 
-    const result = await sendContinuePrompt(stats.containerCount, promptText);
-    if (isAborted()) return;
+    let result;
+    try {
+      result = await sendContinuePrompt(stats.containerCount, promptText);
+    } catch (error) {
+      AC.markTriggerAborted(policyState, snapshot);
+      debugLog("Auto-continue send threw:", error);
+      return;
+    }
+
+    if (isAborted()) {
+      ensureConversationFresh();
+      return;
+    }
 
     if (!result.ok) {
       AC.markTriggerAborted(policyState, snapshot);
 
       if (result.reason === "user_typing") {
-        showToast(`باکس چت خالی نیست؛ «${shortPromptPreview}» ارسال نشد`, false);
+        scheduleAutoContinueRetry(msg, "user_typing");
       } else if (result.reason === "input_not_found") {
-        showToast("ورودی چت پیدا نشد؛ تلاش مجدد انجام می‌شود", false);
+        scheduleAutoContinueRetry(msg, "input_not_found");
       } else if (result.reason === "send_not_confirmed") {
-        showToast(`ارسال «${shortPromptPreview}» تأیید نشد؛ باکس چت را بررسی کنید`, false);
+        showToast(`ارسال «${shortPromptPreview}» تأیید نشد؛ کادر چت را بررسی کنید.`, false);
+      } else {
+        debugLog("Auto-continue failed:", result.reason);
       }
       return;
     }
 
+    clearAutoContinueRetry();
     notifyAutoContinueStatus({
       phase: "running",
       maxSlide: maxSlideBefore,
     });
-
     showToast(
       `در حال ارسال «${shortPromptPreview}» (تا اسلاید ${maxSlideBefore} ترجمه شده)...`,
       true,
       "#1565c0"
     );
 
-    // کمی بعد از ارسال به اسلاید فعلی برگرد تا هنگام مطالعه صفحه نپرد
     setTimeout(() => {
       if (isAborted() || !latestSyncMsg) return;
       const { el } = resolveMatch(latestSyncMsg);
@@ -1174,7 +1387,18 @@
 
     try {
       const waitRes = await waitForGenerationComplete(isAborted);
-      if (waitRes.aborted || isAborted()) return;
+      if (waitRes.aborted || isAborted()) {
+        ensureConversationFresh();
+        return;
+      }
+
+      if (!waitRes.started) {
+        // The composer may have cleared without the provider actually starting
+        // a response. Do not resend automatically: that could duplicate a prompt.
+        AC.markTriggerAborted(policyState, snapshot);
+        showToast("ارسال ثبت شد، اما شروع پاسخ تشخیص داده نشد؛ برای جلوگیری از ارسال تکراری، تلاش خودکار متوقف شد.", false);
+        return;
+      }
 
       const afterStats = getLastAiSlideStats(msg.mode);
       maxSlideAfter = afterStats.maxSlideInLastMsg;
@@ -1193,7 +1417,15 @@
       if (latestSyncMsg) {
         finalSync = performSync(latestSyncMsg, "ادامه آماده شد • بازگشت به ");
       }
+    } catch (error) {
+      debugLog("Auto-continue generation wait failed:", error);
+      if (!isAborted() && policyState.inFlight) {
+        AC.markTriggerAborted(policyState, snapshot);
+      }
     } finally {
+      if (!isAborted() && policyState.inFlight) {
+        AC.markTriggerAborted(policyState, snapshot);
+      }
       notifyAutoContinueStatus({
         phase: "idle",
         maxSlide: maxSlideAfter ?? maxSlideBefore,
@@ -1203,6 +1435,7 @@
       });
     }
   }
+
 
   // --- همگام‌سازی دوطرفه (تزریق دکمه ظریف ↗ PDF کنار تیتر اسلایدها) ---
 
@@ -1492,7 +1725,7 @@
         return { ok: true, inserted: true, autoSent: false };
       }
 
-      showToast("متن اسلاید در کادر چت درج شد", true);
+      showToast("متن اسلاید درج شد و ارسال نشد؛ تا ارسال یا پاک‌کردن پیش‌نویس، Auto-continue منتظر می‌ماند.", true);
       return { ok: true, inserted: true, autoSent: false };
     }
 
@@ -1578,13 +1811,25 @@
       return { ok: true, inserted: true, autoSent: false };
     }
 
-    showToast("تصویر اسلاید در کادر چت درج شد", true);
+    showToast("تصویر اسلاید درج شد و ارسال نشد؛ تا ارسال یا پاک‌کردن پیش‌نویس، Auto-continue منتظر می‌ماند.", true);
     return { ok: true, inserted: true, autoSent: false };
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!sender || sender.id !== chrome.runtime.id) return false;
     if (!msg || typeof msg !== "object") return false;
+
+    if (msg.type === "PROBE_SYNC_TO_PAGE") {
+      const parsed = V.validatePageChangedMessage(msg);
+      if (!parsed.ok) {
+        sendResponse({ ok: false, reason: parsed.reason });
+        return false;
+      }
+
+      ensureConversationFresh();
+      sendResponse(probeSyncToPage(parsed.data));
+      return false;
+    }
 
     if (msg.type === "SYNC_TO_PAGE") {
       const parsed = V.validatePageChangedMessage(msg);
