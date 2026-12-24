@@ -532,6 +532,7 @@ async function handlePdfPageChanged(rawMsg, sender) {
     continuePrompt: SA.resolveContinuePrompt(payload.continuePrompt),
     mode: payload.mode,
     offset: payload.offset,
+    scrollOffsetPx: payload.scrollOffsetPx,
     userInitiated: payload.userInitiated,
     fileKey: payload.fileKey,
     fileName: payload.fileName,
@@ -689,6 +690,76 @@ async function handleAiJumpToSlide(rawMsg, sender) {
   };
 }
 
+async function handleSelectSyncMatch(rawMsg, sender) {
+  if (!V.isTrustedViewerSender(sender, chrome.runtime.id, VIEWER_URL)) {
+    return { ok: false, reason: "untrusted_sender" };
+  }
+  if (
+    !Number.isSafeInteger(rawMsg.matchIndex) ||
+    rawMsg.matchIndex < 0 ||
+    rawMsg.matchIndex > 1000 ||
+    typeof rawMsg.fileKey !== "string" ||
+    rawMsg.fileKey.length < 1 ||
+    rawMsg.fileKey.length > 128
+  ) {
+    return { ok: false, reason: "invalid_match_selection" };
+  }
+
+  const viewerTabId = typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+  if (viewerTabId === null) return { ok: false, reason: "missing_viewer_tab_id" };
+
+  const [aiTabs, session] = await Promise.all([
+    queryUniqueAiTabs(),
+    readSessionState(),
+  ]);
+  const binding = TB.normalizeBinding(session.bindingsByViewerTab[String(viewerTabId)]);
+  let target = null;
+
+  if (binding.mode === "pinned") {
+    const pinned = TB.resolveTargetForViewer({ binding, aiTabs, lastActiveAiTabId: session.lastActiveAiTabId });
+    if (!pinned.ok || !pinned.target) {
+      return { ok: false, reason: pinned.reason || "pinned_tab_closed" };
+    }
+    target = pinned.target;
+  } else {
+    // Prefer the AI tab that was actually selected for this exact PDF, not the
+    // most recently-focused AI tab (which may belong to another open PDF).
+    if (binding.lastResolvedFileKey === rawMsg.fileKey && binding.lastResolvedAiTabId !== null) {
+      target = aiTabs.find((tab) => tab.id === binding.lastResolvedAiTabId) || null;
+    }
+    if (!target && Number.isSafeInteger(rawMsg.targetTabId)) {
+      target = aiTabs.find((tab) => tab.id === rawMsg.targetTabId) || null;
+    }
+    if (!target) {
+      const resolved = TB.resolveTargetForViewer({ binding, aiTabs, lastActiveAiTabId: session.lastActiveAiTabId });
+      if (resolved.ok) target = resolved.target;
+    }
+  }
+
+  if (!target) return { ok: false, reason: "no_ai_tab" };
+
+  try {
+    const result = await chrome.tabs.sendMessage(target.id, {
+      type: "SELECT_SYNC_MATCH",
+      matchIndex: rawMsg.matchIndex,
+      fileKey: rawMsg.fileKey,
+    });
+    return {
+      ...(result && typeof result === "object" ? result : { ok: false }),
+      targetTabId: target.id,
+      targetSummary: TB.formatAiTabSummary(target),
+      result: result && typeof result === "object" ? result : null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      targetTabId: target.id,
+      targetSummary: TB.formatAiTabSummary(target),
+      reason: err?.message || "message_delivery_failed",
+    };
+  }
+}
+
 async function handleSendSlideToChat(rawMsg, sender) {
   if (!V.isTrustedViewerSender(sender, chrome.runtime.id, VIEWER_URL)) {
     return { ok: false, fallbackNeeded: false, reason: "untrusted_sender" };
@@ -753,6 +824,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "PDF_PAGE_CHANGED") {
     handlePdfPageChanged(msg, sender)
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false, reason: "internal_error" }));
+    return true;
+  }
+
+  if (msg.type === "SELECT_SYNC_MATCH") {
+    handleSelectSyncMatch(msg, sender)
       .then((res) => sendResponse(res))
       .catch(() => sendResponse({ ok: false, reason: "internal_error" }));
     return true;

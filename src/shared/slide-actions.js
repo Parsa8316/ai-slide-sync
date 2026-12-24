@@ -45,7 +45,7 @@
 
   const STARTER_PROMPTS = Object.freeze({
     fa: [
-      "این فایل PDF را به‌صورت کامل، اسلاید به اسلاید و به زبان فارسی توضیح بده.",
+      "این فایل PDF را به‌صورت کامل، اسلاید به اسلاید و به زبان فارسی ترجمه کن و توضیح بده.",
       "",
       "قوانین ضروری:",
       "1. تمام اسلایدها را به ترتیب بررسی کن و هیچ اسلایدی را حذف نکن.",
@@ -56,7 +56,7 @@
       "5. اگر شماره یا محتوای اسلایدی خوانا نیست، صریحاً اعلام کن و حدس نزن.",
     ].join("\n"),
     en: [
-      "Please explain this PDF file completely, slide by slide.",
+      "Please translate and explain this PDF file completely, slide by slide.",
       "",
       "Essential formatting rules:",
       "1. Cover every slide in order without skipping any slide.",
@@ -280,6 +280,160 @@
     };
   }
 
+  const MAX_CUSTOM_SLIDE_PROMPTS = 50;
+  const MAX_SLIDE_PROMPT_LABEL_LEN = 60;
+  const MAX_SLIDE_PROMPT_TEMPLATE_LEN = 6000;
+
+  function createDefaultSlidePrompts() {
+    const icons = {
+      explain_simple: "💡",
+      summarize_translate: "📝",
+      exam_questions: "❓",
+    };
+    return Object.values(SLIDE_TEXT_PRESETS).map((preset) => ({
+      id: preset.id,
+      label: preset.label,
+      prompt: preset.instruction,
+      icon: icons[preset.id] || "✦",
+      builtIn: true,
+    }));
+  }
+
+  function cleanSlidePromptString(value, maxLength) {
+    return String(value || "")
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+      .replace(/\r\n?/g, "\n")
+      .trim()
+      .slice(0, maxLength);
+  }
+
+  function validateSlidePromptDefinition(label, prompt) {
+    const safeLabel = cleanSlidePromptString(label, MAX_SLIDE_PROMPT_LABEL_LEN);
+    const safePrompt = cleanSlidePromptString(prompt, MAX_SLIDE_PROMPT_TEMPLATE_LEN);
+    if (!safeLabel) return { ok: false, reason: "empty_label" };
+    if (!safePrompt) return { ok: false, reason: "empty_prompt" };
+    if (String(label || "").trim().length > MAX_SLIDE_PROMPT_LABEL_LEN) {
+      return { ok: false, reason: "label_too_long" };
+    }
+    if (String(prompt || "").trim().length > MAX_SLIDE_PROMPT_TEMPLATE_LEN) {
+      return { ok: false, reason: "prompt_too_long" };
+    }
+    return { ok: true, label: safeLabel, prompt: safePrompt };
+  }
+
+  function normalizeSlidePrompts(raw) {
+    const defaults = createDefaultSlidePrompts();
+    const source = Array.isArray(raw) ? raw.slice(0, 100) : [];
+    const byId = new Map(
+      source
+        .filter((item) => item && typeof item === "object" && typeof item.id === "string")
+        .map((item) => [item.id, item])
+    );
+
+    const builtIns = defaults.map((preset) => {
+      const saved = byId.get(preset.id);
+      const valid = saved
+        ? validateSlidePromptDefinition(saved.label, saved.prompt)
+        : { ok: false };
+      return valid.ok
+        ? { ...preset, label: valid.label, prompt: valid.prompt }
+        : preset;
+    });
+
+    const defaultIds = new Set(defaults.map((item) => item.id));
+    const custom = [];
+    for (const item of source) {
+      if (
+        !item ||
+        typeof item !== "object" ||
+        typeof item.id !== "string" ||
+        !item.id.startsWith("custom-") ||
+        defaultIds.has(item.id)
+      ) {
+        continue;
+      }
+      const valid = validateSlidePromptDefinition(item.label, item.prompt);
+      if (!valid.ok) continue;
+      custom.push({
+        id: item.id.slice(0, 80),
+        label: valid.label,
+        prompt: valid.prompt,
+        icon: "✦",
+        builtIn: false,
+      });
+      if (custom.length >= MAX_CUSTOM_SLIDE_PROMPTS) break;
+    }
+
+    return [...builtIns, ...custom];
+  }
+
+  function resetBuiltInSlidePrompts(current) {
+    const normalized = normalizeSlidePrompts(current);
+    const custom = normalized.filter((item) => !item.builtIn);
+    return [...createDefaultSlidePrompts(), ...custom];
+  }
+
+  function formatSlidePrompt({
+    prompt,
+    filePage,
+    printedPage = null,
+    slideText = "",
+  }) {
+    const template = cleanSlidePromptString(prompt, MAX_SLIDE_PROMPT_TEMPLATE_LEN);
+    if (!template) return { ok: false, reason: "empty_prompt", text: "" };
+
+    const cleanedText = String(slideText || "")
+      .replace(/\r\n?/g, "\n")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    if (!cleanedText) return { ok: false, reason: "empty_slide_text", text: "" };
+
+    let body = cleanedText;
+    let truncated = false;
+    if (body.length > MAX_SLIDE_TEXT_LEN) {
+      body = `${body.slice(0, MAX_SLIDE_TEXT_LEN).trimEnd()}\n… [ادامه متن به‌دلیل طول زیاد کوتاه شد]`;
+      truncated = true;
+    }
+
+    const safeFilePage = V.isSafeIntInRange(filePage, V.MIN_PAGE, V.MAX_PAGE)
+      ? filePage
+      : 1;
+    const safePrintedPage =
+      V.isSafeIntInRange(printedPage, V.MIN_PAGE, V.MAX_PAGE) &&
+      printedPage !== safeFilePage
+        ? printedPage
+        : null;
+    const pageLabel = safePrintedPage
+      ? `اسلاید ${safePrintedPage} (صفحه ${safeFilePage} در فایل PDF)`
+      : `اسلاید ${safeFilePage}`;
+
+    const hasSlideTextPlaceholder = /\{\{\s*slide_text\s*\}\}/i.test(template);
+    const values = {
+      slide_text: body,
+      page: String(safePrintedPage || safeFilePage),
+      file_page: String(safeFilePage),
+      printed_page: safePrintedPage ? String(safePrintedPage) : "",
+      page_label: pageLabel,
+    };
+
+    let result = template.replace(
+      /\{\{\s*(slide_text|page|file_page|printed_page|page_label)\s*\}\}/gi,
+      (_match, key) => values[String(key).toLowerCase()] ?? ""
+    );
+
+    if (!hasSlideTextPlaceholder) {
+      result = `${result.trim()}\n\n[${pageLabel}]\n${body}`;
+    }
+
+    if (result.length > MAX_SEND_TEXT_LEN) {
+      result = `${result.slice(0, MAX_SEND_TEXT_LEN - 45).trimEnd()}\n… [پرامپت به‌دلیل طول زیاد کوتاه شد]`;
+      truncated = true;
+    }
+
+    return { ok: true, text: result, truncated, pageLabel };
+  }
+
   function getStarterPrompt(lang = "fa") {
     return lang === "en" ? STARTER_PROMPTS.en : STARTER_PROMPTS.fa;
   }
@@ -362,6 +516,14 @@
     MAX_IMAGE_DATA_URL_LEN,
     SLIDE_TEXT_PRESETS,
     STARTER_PROMPTS,
+    MAX_CUSTOM_SLIDE_PROMPTS,
+    MAX_SLIDE_PROMPT_LABEL_LEN,
+    MAX_SLIDE_PROMPT_TEMPLATE_LEN,
+    createDefaultSlidePrompts,
+    validateSlidePromptDefinition,
+    normalizeSlidePrompts,
+    resetBuiltInSlidePrompts,
+    formatSlidePrompt,
     validateContinuePrompt,
     resolveContinuePrompt,
     validateAiJumpMessage,

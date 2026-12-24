@@ -31,6 +31,9 @@
   const MAX_PAGE = 100000;
   const MIN_OFFSET = -10000;
   const MAX_OFFSET = 10000;
+  // Extra pixels added to the existing 52px top alignment; negative values are valid.
+  const MIN_SCROLL_OFFSET_PX = -500;
+  const MAX_SCROLL_OFFSET_PX = 500;
 
   function isSafeIntInRange(value, min, max) {
     return (
@@ -264,6 +267,14 @@
       return { ok: false, reason: "invalid_offset" };
     }
 
+    const rawScrollOffsetPx =
+      msg.scrollOffsetPx === undefined || msg.scrollOffsetPx === null
+        ? 0
+        : msg.scrollOffsetPx;
+    if (!isSafeIntInRange(rawScrollOffsetPx, MIN_SCROLL_OFFSET_PX, MAX_SCROLL_OFFSET_PX)) {
+      return { ok: false, reason: "invalid_scroll_offset" };
+    }
+
     const mode = msg.mode === undefined || msg.mode === null ? "slide_prefix" : msg.mode;
     if (typeof mode !== "string" || !ALLOWED_SYNC_MODES.has(mode)) {
       return { ok: false, reason: "invalid_mode" };
@@ -305,6 +316,7 @@
         continuePrompt,
         mode,
         offset: rawOffset,
+        scrollOffsetPx: rawScrollOffsetPx,
         userInitiated: msg.userInitiated !== false,
         force: Boolean(msg.force),
         targetTabId,
@@ -325,6 +337,7 @@
       totalPages: payload.totalPages ?? null,
       mode: payload.mode ?? "slide_prefix",
       offset: payload.offset ?? 0,
+      scrollOffsetPx: payload.scrollOffsetPx ?? 0,
       autoContinue: Boolean(payload.autoContinue),
     });
   }
@@ -366,6 +379,8 @@
     MAX_PAGE,
     MIN_OFFSET,
     MAX_OFFSET,
+    MIN_SCROLL_OFFSET_PX,
+    MAX_SCROLL_OFFSET_PX,
     isSafeIntInRange,
     isSupportedAiUrl,
     getPlatformFromUrl,

@@ -83,6 +83,8 @@
   const BLOCK_TARGET_SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, [role='heading']";
 
   let latestSyncMsg = null;
+  const latestSyncByFileKey = new Map();
+  let activeScrollOffsetPx = 0;
   let autoContinueRetryTimer = null;
   let autoContinueRetryKey = "";
   let autoContinueRetryDeadline = 0;
@@ -146,6 +148,7 @@
       clearAutoContinueRetry();
       conversationEpoch += 1;
       latestSyncMsg = null;
+      latestSyncByFileKey.clear();
       debugLog("Conversation changed; reset Auto-continue policy state.");
     }
     return changed;
@@ -370,37 +373,73 @@
     const roots = root === document ? getAiMessageContainers() : [root];
     const scanRoots = roots.length > 0 ? roots : [document];
 
-    // Pass 1: Semantic headings, paragraphs, list items, bold spans (fast)
     const semanticCandidates = collectCandidates(
       scanRoots,
       SEMANTIC_CANDIDATE_SELECTOR
     );
-    let results = scanCandidatesWithMatcher(semanticCandidates, matcherFn, {
+    const semanticResults = scanCandidatesWithMatcher(semanticCandidates, matcherFn, {
       checkPrefixOnly,
       isFallbackTags: false,
     });
 
-    // Pass 2: Fallback to div/span ONLY if semantic pass found nothing
-    if (results.length === 0) {
-      const fallbackCandidates = collectCandidates(
-        scanRoots,
-        FALLBACK_CANDIDATE_SELECTOR
-      );
-      results = scanCandidatesWithMatcher(fallbackCandidates, matcherFn, {
-        checkPrefixOnly,
-        isFallbackTags: true,
-      });
+    // Always scan div/span too: a semantic result must not hide another valid
+    // heading rendered by a provider inside a non-semantic wrapper.
+    const fallbackCandidates = collectCandidates(
+      scanRoots,
+      FALLBACK_CANDIDATE_SELECTOR
+    );
+    const fallbackResults = scanCandidatesWithMatcher(fallbackCandidates, matcherFn, {
+      checkPrefixOnly,
+      isFallbackTags: true,
+    });
+
+    const byElement = new Map();
+    for (const entry of [...semanticResults, ...fallbackResults]) {
+      const existing = byElement.get(entry.item);
+      if (!existing) {
+        byElement.set(entry.item, { ...entry });
+      } else if (entry.exact && !existing.exact) {
+        existing.exact = true;
+      }
     }
+
+    const results = Array.from(byElement.values());
+    results.sort((a, b) => {
+      if (a.item === b.item || !a.item?.compareDocumentPosition) return 0;
+      const position = a.item.compareDocumentPosition(b.item);
+      if (position & 4) return -1; // b follows a, so a is earlier in DOM order.
+      if (position & 2) return 1;
+      return 0;
+    });
 
     debugLog("Match search:", {
       roots: scanRoots.length,
+      semanticMatches: semanticResults.length,
+      fallbackMatches: fallbackResults.length,
       matched: results.length,
     });
 
     return results;
   }
 
-  function resolveMatch({ filePage, printedPage, mode, offset }) {
+  function buildResolvedMatch(matches, label, targetNum, requestedIndex = 0) {
+    const elements = Array.isArray(matches)
+      ? matches.map((entry) => entry?.item).filter((el) => el && el.isConnected)
+      : [];
+    const safeIndex = elements.length
+      ? Math.min(Math.max(Number.isSafeInteger(requestedIndex) ? requestedIndex : 0, 0), elements.length - 1)
+      : 0;
+    return {
+      el: elements[safeIndex] || null,
+      label,
+      targetNum,
+      matches: elements,
+      matchCount: elements.length,
+      matchIndex: safeIndex,
+    };
+  }
+
+  function resolveMatch({ filePage, printedPage, mode, offset, matchIndex = 0 }) {
     const safeOffset = Number.isSafeInteger(offset) ? offset : 0;
     const rawTarget = filePage + safeOffset;
     const targetNum = M.toSafeSlideNum(rawTarget);
@@ -410,7 +449,7 @@
 
     if (mode === "in_file") {
       if (targetNum === null) {
-        return { el: null, label: `شماره نامعتبر: ${rawTarget}`, targetNum: null };
+        return buildResolvedMatch([], `شماره نامعتبر: ${rawTarget}`, null, 0);
       }
       const matches = findAllMatches(
         (_sample, fullText) => ({
@@ -419,18 +458,18 @@
         }),
         { checkPrefixOnly: false }
       );
-      const el = M.pickBestCandidate(matches, targetNum, { preferLatest: true });
-      return { el, label: `در فایل: ${targetNum}${offsetStr}`, targetNum };
+      return buildResolvedMatch(matches, `در فایل: ${targetNum}${offsetStr}`, targetNum, matchIndex);
     }
 
     if (mode === "printed") {
       const safePrinted = M.toSafeSlideNum(printedPage);
       if (safePrinted === null) {
-        return {
-          el: null,
-          label: `شماره چاپ‌شده روی صفحه ${filePage} پیدا نشد`,
-          targetNum: null,
-        };
+        return buildResolvedMatch(
+          [],
+          `شماره چاپ‌شده روی صفحه ${filePage} پیدا نشد`,
+          null,
+          0
+        );
       }
 
       let matches = findAllMatches(
@@ -448,35 +487,34 @@
         );
       }
 
-      const el = M.pickBestCandidate(matches, targetNum ?? safePrinted, {
-        preferLatest: true,
-      });
-      return {
-        el,
-        label: `شماره روی اسلاید: ${safePrinted}`,
-        targetNum: safePrinted,
-      };
+      return buildResolvedMatch(
+        matches,
+        `شماره روی اسلاید: ${safePrinted}`,
+        safePrinted,
+        matchIndex
+      );
     }
 
-    // Default: slide_prefix
+    // Default: slide_prefix. The first DOM-order result is the default target.
     if (targetNum === null) {
-      return { el: null, label: `شماره نامعتبر: ${rawTarget}`, targetNum: null };
+      return buildResolvedMatch([], `شماره نامعتبر: ${rawTarget}`, null, 0);
     }
 
     const matches = findAllMatches(
       (sample) => M.matchSlidePrefix(sample, targetNum),
       { checkPrefixOnly: true }
     );
-    const el = M.pickBestCandidate(matches, targetNum, {
-      printedPage: M.toSafeSlideNum(printedPage),
-      preferLatest: true,
-    });
 
-    return { el, label: `اسلاید ${targetNum}${offsetStr}`, targetNum };
+    return buildResolvedMatch(
+      matches,
+      `اسلاید ${targetNum}${offsetStr}`,
+      targetNum,
+      matchIndex
+    );
   }
 
   function highlightElement(el) {
-    if (!el) return;
+    if (!el || !el.isConnected || isAIGenerating()) return;
 
     let state = highlightStateMap.get(el);
     if (state) {
@@ -497,14 +535,29 @@
     el.style.backgroundColor = "rgba(255, 224, 102, 0.32)";
     el.style.borderRadius = "6px";
 
-    state.fadeTimer = setTimeout(() => {
+    const restoreWhenIdle = () => {
+      if (!el.isConnected) {
+        highlightStateMap.delete(el);
+        return;
+      }
+      // Do not write to the AI's live response DOM while it is generating.
+      if (isAIGenerating()) {
+        state.restoreTimer = setTimeout(restoreWhenIdle, 500);
+        return;
+      }
       el.style.backgroundColor = state.prevBg;
       state.restoreTimer = setTimeout(() => {
+        if (isAIGenerating()) {
+          state.restoreTimer = setTimeout(restoreWhenIdle, 500);
+          return;
+        }
         el.style.transition = state.prevTransition;
         el.style.borderRadius = state.prevRadius;
         highlightStateMap.delete(el);
       }, 350);
-    }, 1500);
+    };
+
+    state.fadeTimer = setTimeout(restoreWhenIdle, 1500);
   }
 
   function showToast(text, found, bgOverride = null) {
@@ -567,7 +620,10 @@
     return null;
   }
 
-  function scrollToWithOffset(el, offsetPx = SCROLL_TOP_OFFSET) {
+  function scrollToWithOffset(
+    el,
+    offsetPx = SCROLL_TOP_OFFSET + activeScrollOffsetPx
+  ) {
     const container = findScrollableAncestor(el);
     if (container) {
       const containerRect = container.getBoundingClientRect();
@@ -1161,25 +1217,45 @@
     };
   }
 
-  function performSync(msg, toastPrefix = "") {
-    const { el, label, targetNum } = resolveMatch(msg);
+  function performSync(msg, toastPrefix = "", requestedMatchIndex = 0) {
+    const scrollOffset = Number.isSafeInteger(msg.scrollOffsetPx)
+      ? Math.min(Math.max(msg.scrollOffsetPx, V.MIN_SCROLL_OFFSET_PX), V.MAX_SCROLL_OFFSET_PX)
+      : 0;
+    activeScrollOffsetPx = scrollOffset;
+
+    const resolved = resolveMatch({ ...msg, matchIndex: requestedMatchIndex });
+    const {
+      el,
+      label,
+      targetNum,
+      matchCount = 0,
+      matchIndex = 0,
+    } = resolved;
     debugLog("Sync resolved:", {
       filePage: msg.filePage,
       mode: msg.mode,
       label,
       found: Boolean(el),
+      matchCount,
+      matchIndex,
     });
 
     if (el) {
       scrollToWithOffset(el);
-      highlightElement(el);
+      // Do not touch style/HTML attributes of a live response while the AI is streaming.
+      if (!isAIGenerating()) {
+        highlightElement(el);
+      }
       const preview = M.normalizeText(getCleanTextContent(el)).slice(0, 44);
-      showToast(`✓ ${toastPrefix}${label} ← «${preview}»`, true);
+      const occurrenceNote = matchCount > 1
+        ? ` • ${matchCount} مورد پیدا شد؛ مورد ${matchIndex + 1} نمایش داده شد`
+        : "";
+      showToast(`✓ ${toastPrefix}${label} ← «${preview}»${occurrenceNote}`, true);
     } else {
       showToast(`پیدا نشد: ${label}`, false);
     }
 
-    return { el, label, targetNum };
+    return { el, label, targetNum, matchCount, matchIndex };
   }
 
 
@@ -1368,6 +1444,8 @@
     notifyAutoContinueStatus({
       phase: "running",
       maxSlide: maxSlideBefore,
+      filePage: msg.filePage,
+      fileKey: msg.fileKey,
     });
     showToast(
       `در حال ارسال «${shortPromptPreview}» (تا اسلاید ${maxSlideBefore} ترجمه شده)...`,
@@ -1432,6 +1510,10 @@
         madeProgress,
         found: finalSync ? Boolean(finalSync.el) : null,
         label: finalSync?.label || "",
+        matchCount: finalSync?.matchCount ?? 0,
+        matchIndex: finalSync?.matchIndex ?? 0,
+        filePage: latestSyncMsg?.filePage ?? msg.filePage,
+        fileKey: latestSyncMsg?.fileKey ?? msg.fileKey,
       });
     }
   }
@@ -1846,16 +1928,51 @@
       }
 
       latestSyncMsg = payload;
-      const { el, label, targetNum } = performSync(payload);
+      if (payload.fileKey) {
+        latestSyncByFileKey.set(payload.fileKey, payload);
+        while (latestSyncByFileKey.size > 20) {
+          const oldestKey = latestSyncByFileKey.keys().next().value;
+          latestSyncByFileKey.delete(oldestKey);
+        }
+      }
+      const syncResult = performSync(payload, "", 0);
       scheduleHeadingAnnotation();
-      maybeAutoContinue(payload, el, targetNum).catch(() => {});
+      maybeAutoContinue(payload, syncResult.el, syncResult.targetNum).catch(() => {});
 
       sendResponse({
         ok: true,
-        found: Boolean(el),
-        label,
-        targetNum,
+        found: Boolean(syncResult.el),
+        label: syncResult.label,
+        targetNum: syncResult.targetNum,
+        matchCount: syncResult.matchCount,
+        matchIndex: syncResult.matchIndex,
         platform: getPlatform(),
+      });
+      return false;
+    }
+
+    if (msg.type === "SELECT_SYNC_MATCH") {
+      const matchSource = msg.fileKey
+        ? latestSyncByFileKey.get(msg.fileKey)
+        : latestSyncMsg;
+      if (
+        !matchSource ||
+        !Number.isSafeInteger(msg.matchIndex) ||
+        msg.matchIndex < 0 ||
+        msg.matchIndex > 1000 ||
+        (msg.fileKey && matchSource.fileKey && msg.fileKey !== matchSource.fileKey)
+      ) {
+        sendResponse({ ok: false, reason: "invalid_or_stale_match_selection" });
+        return false;
+      }
+      const selected = performSync(matchSource, "", msg.matchIndex);
+      sendResponse({
+        ok: Boolean(selected.el),
+        found: Boolean(selected.el),
+        label: selected.label,
+        targetNum: selected.targetNum,
+        matchCount: selected.matchCount,
+        matchIndex: selected.matchIndex,
       });
       return false;
     }

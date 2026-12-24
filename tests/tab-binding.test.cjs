@@ -145,3 +145,30 @@ test("validateAutoContinueStatusMessage accepts only strict phases and safe fiel
     false
   );
 });
+
+test("validateAutoContinueStatusMessage preserves duplicate-match metadata safely", () => {
+  const valid = TB.validateAutoContinueStatusMessage({
+    phase: "idle",
+    maxSlide: 12,
+    found: true,
+    matchCount: 3,
+    matchIndex: 2,
+    filePage: 8,
+    fileKey: "pdfStateV3_test",
+  });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.data.matchCount, 3);
+  assert.equal(valid.data.matchIndex, 2);
+  assert.equal(valid.data.filePage, 8);
+  assert.equal(valid.data.fileKey, "pdfStateV3_test");
+
+  const unsafe = TB.validateAutoContinueStatusMessage({
+    phase: "idle", matchCount: 999999, matchIndex: -4, filePage: "8", fileKey: "x".repeat(200),
+  });
+  assert.equal(unsafe.ok, true);
+  assert.equal(unsafe.data.matchCount, 1000);
+  assert.equal(unsafe.data.matchIndex, 0);
+  assert.equal(unsafe.data.filePage, null);
+  assert.equal(unsafe.data.fileKey.length, 128);
+});
+

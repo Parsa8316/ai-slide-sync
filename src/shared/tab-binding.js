@@ -282,6 +282,19 @@
         madeProgress:
           typeof msg.madeProgress === "boolean" ? msg.madeProgress : null,
         label: typeof msg.label === "string" ? msg.label.slice(0, 120) : "",
+        matchCount:
+          typeof msg.matchCount === "number" && Number.isSafeInteger(msg.matchCount)
+            ? Math.min(Math.max(msg.matchCount, 0), 1000)
+            : null,
+        matchIndex:
+          typeof msg.matchIndex === "number" && Number.isSafeInteger(msg.matchIndex)
+            ? Math.min(Math.max(msg.matchIndex, 0), 999)
+            : 0,
+        filePage:
+          typeof msg.filePage === "number" && V.isSafeIntInRange(msg.filePage, V.MIN_PAGE, V.MAX_PAGE)
+            ? msg.filePage
+            : null,
+        fileKey: typeof msg.fileKey === "string" ? msg.fileKey.slice(0, 128) : null,
       },
     };
   }

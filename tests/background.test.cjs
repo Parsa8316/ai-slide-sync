@@ -559,3 +559,33 @@ test("background.js routes AI_JUMP_TO_SLIDE strictly to linked viewers and SEND_
   assert.equal(badSend.ok, false);
   assert.equal(badSend.reason, "unsupported_image_format");
 });
+
+test("background routes SELECT_SYNC_MATCH to the PDF's pinned AI tab", async () => {
+  const viewerUrl = "chrome-extension://test-ext-id/viewer.html?file=file%3A%2F%2F%2Fslides.pdf";
+  const h = createMockBackgroundHarness({
+    initialTabs: [
+      { id: 2, active: false, url: "https://gemini.google.com/app/1", title: "Gemini" },
+      { id: 3, active: true, url: "https://claude.ai/chat/2", title: "Claude" },
+      { id: 50, active: false, url: viewerUrl, title: "slides.pdf" },
+    ],
+  });
+
+  const pinned = await h.dispatchMessage(
+    { type: "SET_TARGET_TAB", mode: "pinned", targetTabId: 2 },
+    { id: h.EXT_ID, url: viewerUrl, tab: { id: 50 } }
+  );
+  assert.equal(pinned.ok, true);
+
+  const response = await h.dispatchMessage(
+    { type: "SELECT_SYNC_MATCH", matchIndex: 1, targetTabId: 3, fileKey: "pdfStateV3_test" },
+    { id: h.EXT_ID, url: viewerUrl, tab: { id: 50 } }
+  );
+
+  assert.equal(response.ok, true);
+  assert.equal(response.targetTabId, 2);
+  assert.equal(h.calls.tabsSendMessage.length, 1);
+  assert.equal(h.calls.tabsSendMessage[0].tabId, 2);
+  assert.equal(h.calls.tabsSendMessage[0].payload.type, "SELECT_SYNC_MATCH");
+  assert.equal(h.calls.tabsSendMessage[0].payload.matchIndex, 1);
+});
+

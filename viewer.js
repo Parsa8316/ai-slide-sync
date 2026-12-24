@@ -53,6 +53,9 @@ let currentStatusDetail = "هیچ تب هوش مصنوعی باز نیست";
 let lastMatchOutcome = null; // { targetTabId, found, label } | null
 let lastRenderedSelectKey = "";
 let savedContinuePrompt = SA.DEFAULT_CONTINUE_PROMPT;
+const SLIDE_PROMPTS_STORAGE_KEY = "slidePromptsV1";
+let slidePrompts = SA.createDefaultSlidePrompts();
+let editingSlidePromptId = null;
 
 // DOM references
 const pageWrapper = document.getElementById("pageWrapper");
@@ -70,6 +73,7 @@ const printedBadge = document.getElementById("printedBadge");
 const syncToggle = document.getElementById("syncToggle");
 const syncModeEl = document.getElementById("syncMode");
 const offsetInput = document.getElementById("offsetInput");
+const scrollOffsetInput = document.getElementById("scrollOffsetInput");
 const autoOpenToggle = document.getElementById("autoOpenToggle");
 const autoContinueToggle = document.getElementById("autoContinueToggle");
 const quickSendAutoToggle = document.getElementById("quickSendAutoToggle");
@@ -78,10 +82,29 @@ const continuePromptHint = document.getElementById("continuePromptHint");
 const targetTabSelect = document.getElementById("targetTabSelect");
 const syncStatusPill = document.getElementById("syncStatusPill");
 const syncStatusText = document.getElementById("syncStatusText");
+const matchNavigator = document.getElementById("matchNavigator");
+const matchPrevBtn = document.getElementById("matchPrevBtn");
+const matchNextBtn = document.getElementById("matchNextBtn");
+const matchCountLabel = document.getElementById("matchCountLabel");
 const settingsBtn = document.getElementById("settingsBtn");
 const settingsPopover = document.getElementById("settingsPopover");
 const sendMenuBtn = document.getElementById("sendMenuBtn");
 const sendMenuPopover = document.getElementById("sendMenuPopover");
+const sendMenuMain = document.getElementById("sendMenuMain");
+const defaultSlidePromptButtons = document.getElementById("defaultSlidePromptButtons");
+const personalSlidePromptSection = document.getElementById("personalSlidePromptSection");
+const personalSlidePromptButtons = document.getElementById("personalSlidePromptButtons");
+const manageSlidePromptsBtn = document.getElementById("manageSlidePromptsBtn");
+const promptManagerPanel = document.getElementById("promptManagerPanel");
+const promptManagerItems = document.getElementById("promptManagerItems");
+const promptEditorName = document.getElementById("promptEditorName");
+const promptEditorText = document.getElementById("promptEditorText");
+const promptEditorError = document.getElementById("promptEditorError");
+const promptNewBtn = document.getElementById("promptNewBtn");
+const promptSaveBtn = document.getElementById("promptSaveBtn");
+const promptDeleteBtn = document.getElementById("promptDeleteBtn");
+const promptResetDefaultsBtn = document.getElementById("promptResetDefaultsBtn");
+const promptManagerCloseBtn = document.getElementById("promptManagerCloseBtn");
 const sendSlideImageBtn = document.getElementById("sendSlideImageBtn");
 const copyStarterFaBtn = document.getElementById("copyStarterFaBtn");
 const copyStarterEnBtn = document.getElementById("copyStarterEnBtn");
@@ -105,6 +128,50 @@ function showViewerToast(message, tone = "ok", durationMs = 2800) {
   toastTimer = setTimeout(() => {
     viewerToast.classList.remove("visible");
   }, durationMs);
+}
+
+
+function updateMatchNavigator(matchCount = 0, matchIndex = 0) {
+  const count = Number.isSafeInteger(matchCount) && matchCount > 1 ? matchCount : 0;
+  const index = count ? Math.min(Math.max(Number(matchIndex) || 0, 0), count - 1) : 0;
+  matchNavigator.hidden = count < 2;
+  matchCountLabel.textContent = count ? `${index + 1} / ${count}` : "۱ / ۱";
+  matchPrevBtn.disabled = count < 2;
+  matchNextBtn.disabled = count < 2;
+}
+
+async function changeMatchedOccurrence(delta) {
+  const count = lastMatchOutcome?.matchCount || 0;
+  if (count < 2 || !currentStorageKey) return;
+
+  const currentIndex = lastMatchOutcome.matchIndex || 0;
+  const nextIndex = (currentIndex + delta + count) % count;
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: "SELECT_SYNC_MATCH",
+      matchIndex: nextIndex,
+      targetTabId: currentResolvedTargetId,
+      fileKey: currentStorageKey,
+    });
+    if (!response?.ok) {
+      showViewerToast("جابجایی به نتیجه دیگر ممکن نشد؛ صفحه را دوباره همگام کنید.", "warn");
+      return;
+    }
+
+    const result = response.result || {};
+    const nextCount = Number.isSafeInteger(result.matchCount) ? result.matchCount : count;
+    const resolvedIndex = Number.isSafeInteger(result.matchIndex) ? result.matchIndex : nextIndex;
+    lastMatchOutcome = {
+      ...lastMatchOutcome,
+      targetTabId: response.targetTabId ?? currentResolvedTargetId,
+      matchCount: nextCount,
+      matchIndex: resolvedIndex,
+      label: result.label || lastMatchOutcome.label,
+    };
+    updateMatchNavigator(nextCount, resolvedIndex);
+  } catch {
+    showViewerToast("ارتباط با تب هوش مصنوعی برای جابجایی نتیجه برقرار نشد.", "warn");
+  }
 }
 
 // --- Status Indicator & Target Tab Selector ---
@@ -297,6 +364,9 @@ targetTabSelect.addEventListener("change", async () => {
   }
 });
 
+matchPrevBtn.addEventListener("click", () => changeMatchedOccurrence(-1));
+matchNextBtn.addEventListener("click", () => changeMatchedOccurrence(1));
+
 // --- Bidirectional Sync (Chat -> PDF) with Reverse Mapping & Anti-Loop ---
 
 function recordPrintedMapping(filePage, printedNum) {
@@ -421,6 +491,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "VIEWER_AUTO_CONTINUE_STATUS") {
+    if (msg.fileKey && currentStorageKey && msg.fileKey !== currentStorageKey) {
+      return false;
+    }
     if (
       currentResolvedTargetId !== null &&
       msg.aiTabId !== currentResolvedTargetId
@@ -440,10 +513,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } else if (msg.phase === "idle") {
       if (typeof msg.found === "boolean") {
         lastMatchOutcome = {
+          ...(lastMatchOutcome || {}),
           targetTabId: msg.aiTabId,
           found: msg.found,
           label: msg.label || "",
+          matchCount: Number.isSafeInteger(msg.matchCount) ? msg.matchCount : (lastMatchOutcome?.matchCount || 0),
+          matchIndex: Number.isSafeInteger(msg.matchIndex) ? msg.matchIndex : (lastMatchOutcome?.matchIndex || 0),
+          filePage: Number.isSafeInteger(msg.filePage) ? msg.filePage : lastMatchOutcome?.filePage,
+          fileKey: typeof msg.fileKey === "string" ? msg.fileKey : lastMatchOutcome?.fileKey,
         };
+        updateMatchNavigator(lastMatchOutcome.matchCount, lastMatchOutcome.matchIndex);
         setSyncStatus(
           msg.found ? "connected_found" : "connected_not_found",
           `${targetLabel}${msg.label ? ` • ${msg.label}` : ""}`
@@ -476,6 +555,7 @@ function setPopoverOpen(open) {
 
 function setSendMenuOpen(open) {
   if (open) setPopoverOpen(false);
+  if (!open) closePromptManager();
   sendMenuPopover.hidden = !open;
   sendMenuBtn.setAttribute("aria-expanded", String(open));
   sendMenuBtn.classList.toggle("active", open);
@@ -487,6 +567,179 @@ function updateSendModeHint() {
     ? "حالت درج: درج + ارسال خودکار در چت"
     : "حالت درج: فقط درج در کادر چت (بدون ارسال خودکار)";
 }
+
+
+function createSlidePromptButton(prompt) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "menu-action-btn";
+  button.dataset.sendSlidePrompt = prompt.id;
+  button.title = prompt.prompt; // Native hover tooltip shows the complete prompt.
+  button.textContent = `${prompt.icon || "✦"} ${prompt.label}`;
+  return button;
+}
+
+function renderSlidePromptButtons() {
+  const builtIns = slidePrompts.filter((item) => item.builtIn);
+  const personal = slidePrompts.filter((item) => !item.builtIn);
+  defaultSlidePromptButtons.replaceChildren(
+    ...builtIns.map(createSlidePromptButton)
+  );
+  personalSlidePromptButtons.replaceChildren(
+    ...personal.map(createSlidePromptButton)
+  );
+  personalSlidePromptSection.hidden = personal.length === 0;
+}
+
+function renderPromptManagerItems() {
+  const fragment = document.createDocumentFragment();
+  for (const prompt of slidePrompts) {
+    const row = document.createElement("div");
+    row.className = "prompt-manager-item";
+    const label = document.createElement("span");
+    label.textContent = `${prompt.builtIn ? "آماده" : "شخصی"} • ${prompt.label}`;
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.textContent = "ویرایش";
+    edit.dataset.editSlidePrompt = prompt.id;
+    row.append(label, edit);
+    fragment.appendChild(row);
+  }
+  promptManagerItems.replaceChildren(fragment);
+}
+
+function clearPromptEditor() {
+  editingSlidePromptId = null;
+  promptEditorName.value = "";
+  promptEditorText.value = "";
+  promptEditorError.textContent = "";
+  promptSaveBtn.textContent = "افزودن پرامپت";
+  promptDeleteBtn.hidden = true;
+}
+
+function loadPromptIntoEditor(prompt) {
+  editingSlidePromptId = prompt.id;
+  promptEditorName.value = prompt.label;
+  promptEditorText.value = prompt.prompt;
+  promptEditorError.textContent = "";
+  promptSaveBtn.textContent = "ذخیره تغییرات";
+  promptDeleteBtn.hidden = Boolean(prompt.builtIn);
+}
+
+function openPromptManager() {
+  sendMenuMain.hidden = true;
+  promptManagerPanel.hidden = false;
+  renderPromptManagerItems();
+  clearPromptEditor();
+}
+
+function closePromptManager() {
+  promptManagerPanel.hidden = true;
+  sendMenuMain.hidden = false;
+}
+
+async function persistSlidePrompts() {
+  slidePrompts = SA.normalizeSlidePrompts(slidePrompts);
+  await chrome.storage.local.set({ [SLIDE_PROMPTS_STORAGE_KEY]: slidePrompts });
+  renderSlidePromptButtons();
+  renderPromptManagerItems();
+}
+
+manageSlidePromptsBtn.addEventListener("click", () => openPromptManager());
+promptManagerCloseBtn.addEventListener("click", closePromptManager);
+promptNewBtn.addEventListener("click", () => clearPromptEditor());
+
+promptManagerItems.addEventListener("click", (event) => {
+  const editButton = event.target.closest("[data-edit-slide-prompt]");
+  if (!editButton) return;
+  const prompt = slidePrompts.find((item) => item.id === editButton.dataset.editSlidePrompt);
+  if (prompt) loadPromptIntoEditor(prompt);
+});
+
+promptSaveBtn.addEventListener("click", async () => {
+  const validation = SA.validateSlidePromptDefinition(
+    promptEditorName.value,
+    promptEditorText.value
+  );
+  if (!validation.ok) {
+    const messages = {
+      empty_label: "عنوان پرامپت را وارد کنید.",
+      empty_prompt: "متن پرامپت نمی‌تواند خالی باشد.",
+      label_too_long: "عنوان حداکثر ۶۰ کاراکتر است.",
+      prompt_too_long: "متن پرامپت حداکثر ۶۰۰۰ کاراکتر است.",
+    };
+    promptEditorError.textContent = messages[validation.reason] || "اطلاعات پرامپت معتبر نیست.";
+    return;
+  }
+
+  const existingIndex = editingSlidePromptId
+    ? slidePrompts.findIndex((item) => item.id === editingSlidePromptId)
+    : -1;
+  if (existingIndex >= 0) {
+    slidePrompts[existingIndex] = {
+      ...slidePrompts[existingIndex],
+      label: validation.label,
+      prompt: validation.prompt,
+    };
+  } else {
+    const personalCount = slidePrompts.filter((item) => !item.builtIn).length;
+    if (personalCount >= SA.MAX_CUSTOM_SLIDE_PROMPTS) {
+      promptEditorError.textContent = "حداکثر ۵۰ پرامپت شخصی می‌توانید ذخیره کنید.";
+      return;
+    }
+    const id = `custom-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`}`;
+    slidePrompts.push({
+      id,
+      label: validation.label,
+      prompt: validation.prompt,
+      icon: "✦",
+      builtIn: false,
+    });
+    editingSlidePromptId = id;
+  }
+
+  try {
+    await persistSlidePrompts();
+    const saved = slidePrompts.find((item) => item.id === editingSlidePromptId);
+    if (saved) loadPromptIntoEditor(saved);
+    showViewerToast("پرامپت ذخیره شد.", "ok");
+  } catch {
+    showViewerToast("ذخیره پرامپت در حافظه ناموفق بود.", "warn");
+  }
+});
+
+promptDeleteBtn.addEventListener("click", async () => {
+  if (!editingSlidePromptId) return;
+  const selected = slidePrompts.find((item) => item.id === editingSlidePromptId);
+  if (!selected || selected.builtIn) return;
+  slidePrompts = slidePrompts.filter((item) => item.id !== editingSlidePromptId);
+  try {
+    await persistSlidePrompts();
+    clearPromptEditor();
+    showViewerToast("پرامپت شخصی حذف شد.", "ok");
+  } catch {
+    showViewerToast("حذف پرامپت ناموفق بود.", "warn");
+  }
+});
+
+promptResetDefaultsBtn.addEventListener("click", async () => {
+  // Personal prompts are deliberately preserved when built-in prompts are reset.
+  slidePrompts = SA.resetBuiltInSlidePrompts(slidePrompts);
+  try {
+    await persistSlidePrompts();
+    clearPromptEditor();
+    showViewerToast("پرامپت‌های آماده به پیش‌فرض بازگشتند؛ پرامپت‌های شخصی حفظ شدند.", "ok", 3600);
+  } catch {
+    showViewerToast("بازگردانی پرامپت‌های پیش‌فرض ناموفق بود.", "warn");
+  }
+});
+
+sendMenuPopover.addEventListener("click", (event) => {
+  const promptButton = event.target.closest("[data-send-slide-prompt]");
+  if (promptButton) {
+    handleSendSlideTextPrompt(promptButton.dataset.sendSlidePrompt);
+  }
+});
 
 settingsBtn.addEventListener("click", (e) => {
   e.stopPropagation();
@@ -600,16 +853,22 @@ async function copyTextFallback(text, successMsg) {
   }
 }
 
-async function handleSendSlideTextPreset(presetId) {
+async function handleSendSlideTextPrompt(promptId) {
   setSendMenuOpen(false);
   if (!pdfDoc) {
     showViewerToast("ابتدا یک فایل PDF باز کنید", "warn");
     return;
   }
 
+  const prompt = slidePrompts.find((item) => item.id === promptId);
+  if (!prompt) {
+    showViewerToast("پرامپت انتخاب‌شده پیدا نشد.", "warn");
+    return;
+  }
+
   const slideText = await extractCurrentSlidePlainText();
-  const formatted = SA.formatSlideTextPrompt({
-    presetId,
+  const formatted = SA.formatSlidePrompt({
+    prompt: prompt.prompt,
     filePage: currentPage,
     printedPage: lastPrintedPage,
     slideText,
@@ -637,9 +896,10 @@ async function handleSendSlideTextPreset(presetId) {
       const targetLabel = resp.targetSummary?.platformLabel || "چت";
       showViewerToast(
         resp.autoSent
-          ? `متن اسلاید به ${targetLabel} ارسال شد`
-          : `متن اسلاید در کادر ${targetLabel} درج شد`,
-        "ok"
+          ? `پرامپت «${prompt.label}» به ${targetLabel} ارسال شد`
+          : `پرامپت «${prompt.label}» در کادر ${targetLabel} درج شد`,
+        "ok",
+        3200
       );
       return;
     }
@@ -649,7 +909,7 @@ async function handleSendSlideTextPreset(presetId) {
 
   await copyTextFallback(
     formatted.text,
-    "متن اسلاید کپی شد — در کادر چت Ctrl+V بزنید"
+    "متن پرامپت کپی شد — در کادر چت Ctrl+V بزنید"
   );
 }
 
@@ -765,13 +1025,6 @@ async function handleSendSlideImage() {
   }
 }
 
-sendMenuPopover.querySelectorAll("[data-send-preset]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const presetId = btn.getAttribute("data-send-preset");
-    handleSendSlideTextPreset(presetId);
-  });
-});
-
 sendSlideImageBtn.addEventListener("click", () => {
   handleSendSlideImage();
 });
@@ -871,6 +1124,13 @@ async function loadSavedFileState(v3Key, legacyKey) {
   return null;
 }
 
+// Extra top spacing is a signed adjustment to the built-in 52px alignment.
+function getScrollOffsetValue() {
+  const parsed = Number.parseInt(scrollOffsetInput.value, 10);
+  if (!Number.isSafeInteger(parsed)) return 0;
+  return Math.min(Math.max(parsed, V.MIN_SCROLL_OFFSET_PX), V.MAX_SCROLL_OFFSET_PX);
+}
+
 // --- Sync Notification to Background ---
 
 function notifyAI(filePage, printedPage, { userInitiated = true, force = false } = {}) {
@@ -884,6 +1144,13 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
     return;
   }
 
+  if (
+    !lastMatchOutcome ||
+    lastMatchOutcome.filePage !== filePage ||
+    lastMatchOutcome.fileKey !== currentStorageKey
+  ) {
+    updateMatchNavigator(0, 0);
+  }
   const parsedOffset = Number.parseInt(offsetInput.value, 10);
   const safeOffset = V.isSafeIntInRange(parsedOffset, V.MIN_OFFSET, V.MAX_OFFSET)
     ? parsedOffset
@@ -904,6 +1171,7 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
         continuePrompt: SA.resolveContinuePrompt(savedContinuePrompt),
         mode,
         offset: safeOffset,
+        scrollOffsetPx: getScrollOffsetValue(),
         userInitiated,
         force,
         fileKey: currentStorageKey,
@@ -950,6 +1218,8 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
         resp.syncResult &&
         resp.syncResult.found === false
       ) {
+        lastMatchOutcome = null;
+        updateMatchNavigator(0, 0);
         setSyncStatus(
           "connected_found",
           `${targetLabel} • فایل PDF شناسایی شد؛ تیتر این اسلاید هنوز در پاسخ وجود ندارد`
@@ -958,14 +1228,26 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
       }
 
       if (resp.syncResult && typeof resp.syncResult.found === "boolean") {
+        const matchCount = Number.isSafeInteger(resp.syncResult.matchCount)
+          ? resp.syncResult.matchCount
+          : (resp.syncResult.found ? 1 : 0);
+        const matchIndex = Number.isSafeInteger(resp.syncResult.matchIndex)
+          ? resp.syncResult.matchIndex
+          : 0;
         lastMatchOutcome = {
           targetTabId: resp.targetTabId,
           found: resp.syncResult.found,
           label: resp.syncResult.label || "",
+          matchCount,
+          matchIndex,
+          filePage,
+          fileKey: currentStorageKey,
         };
+        updateMatchNavigator(matchCount, matchIndex);
+        const duplicateNote = matchCount > 1 ? ` • ${matchCount} مورد پیدا شد` : "";
         setSyncStatus(
           resp.syncResult.found ? "connected_found" : "connected_not_found",
-          `${targetLabel}${resp.syncResult.label ? ` • ${resp.syncResult.label}` : ""}`
+          `${targetLabel}${resp.syncResult.label ? ` • ${resp.syncResult.label}` : ""}${duplicateNote}`
         );
       }
     } catch {
@@ -1720,6 +2002,17 @@ syncModeEl.addEventListener("change", () => {
   if (pdfDoc) notifyAI(currentPage, lastPrintedPage, { userInitiated: true, force: true });
 });
 
+
+scrollOffsetInput.addEventListener("change", () => {
+  const value = Number.parseInt(scrollOffsetInput.value, 10);
+  const safeValue = Number.isSafeInteger(value)
+    ? Math.min(Math.max(value, V.MIN_SCROLL_OFFSET_PX), V.MAX_SCROLL_OFFSET_PX)
+    : 0;
+  scrollOffsetInput.value = String(safeValue);
+  chrome.storage.local.set({ syncScrollOffsetPx: safeValue }).catch(() => {});
+  if (pdfDoc) notifyAI(currentPage, lastPrintedPage, { userInitiated: false, force: true });
+});
+
 syncToggle.addEventListener("change", () => {
   chrome.storage.local.set({ syncEnabled: syncToggle.checked }).catch(() => {});
   if (!syncToggle.checked) {
@@ -1866,14 +2159,24 @@ async function init() {
       "syncEnabled",
       "continuePrompt",
       "quickSendAutoSend",
+      "syncScrollOffsetPx",
+      SLIDE_PROMPTS_STORAGE_KEY,
     ]);
     autoOpenToggle.checked = prefs.autoOpen !== false;
     autoContinueToggle.checked = prefs.autoContinue !== false;
     syncToggle.checked = prefs.syncEnabled !== false;
     quickSendAutoToggle.checked = prefs.quickSendAutoSend === true;
+    const savedScrollOffset = Number.isSafeInteger(prefs.syncScrollOffsetPx)
+      ? Math.min(Math.max(prefs.syncScrollOffsetPx, V.MIN_SCROLL_OFFSET_PX), V.MAX_SCROLL_OFFSET_PX)
+      : 0;
+    scrollOffsetInput.value = String(savedScrollOffset);
     savedContinuePrompt = SA.resolveContinuePrompt(prefs.continuePrompt);
     continuePromptInput.value = savedContinuePrompt;
+    slidePrompts = SA.normalizeSlidePrompts(prefs[SLIDE_PROMPTS_STORAGE_KEY]);
+    renderSlidePromptButtons();
+    updateMatchNavigator(0, 0);
     updateSendModeHint();
+    chrome.storage.local.set({ [SLIDE_PROMPTS_STORAGE_KEY]: slidePrompts }).catch(() => {});
   } catch {
     // Keep HTML defaults on storage error
   }

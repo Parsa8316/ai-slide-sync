@@ -196,3 +196,56 @@ test("validateSendSlideMessage enforces text/image formats, size caps, and defau
     false
   );
 });
+
+test("normalizeSlidePrompts preserves edits, supplies missing defaults, and keeps personal prompts", () => {
+  const defaults = SA.createDefaultSlidePrompts();
+  const raw = [
+    { ...defaults[0], label: "عنوان ویرایش‌شده", prompt: "دستور جدید {{slide_text}}" },
+    { id: "custom-demo", label: "پرامپت شخصی", prompt: "این متن را بررسی کن" },
+  ];
+  const normalized = SA.normalizeSlidePrompts(raw);
+
+  assert.equal(normalized.length, 4);
+  assert.equal(normalized[0].label, "عنوان ویرایش‌شده");
+  assert.equal(normalized[0].prompt, "دستور جدید {{slide_text}}");
+  assert.equal(normalized[1].id, defaults[1].id);
+  assert.equal(normalized[3].id, "custom-demo");
+  assert.equal(normalized[3].builtIn, false);
+});
+
+test("resetBuiltInSlidePrompts restores built-ins without deleting personal prompts", () => {
+  const defaults = SA.createDefaultSlidePrompts();
+  const edited = SA.normalizeSlidePrompts([
+    { ...defaults[0], label: "تغییر کرده", prompt: "متن تغییر کرده" },
+    { id: "custom-keep", label: "شخصی", prompt: "دستور شخصی" },
+  ]);
+  const restored = SA.resetBuiltInSlidePrompts(edited);
+
+  assert.equal(restored[0].label, defaults[0].label);
+  assert.equal(restored[0].prompt, defaults[0].prompt);
+  assert.equal(restored.some((item) => item.id === "custom-keep"), true);
+});
+
+test("formatSlidePrompt supports placeholders and appends slide text when placeholder is absent", () => {
+  const withPlaceholder = SA.formatSlidePrompt({
+    prompt: "اسلاید {{page}} را توضیح بده:\\n{{slide_text}}",
+    filePage: 4,
+    printedPage: 2,
+    slideText: "متن آزمایشی",
+  });
+  assert.equal(withPlaceholder.ok, true);
+  assert.match(withPlaceholder.text, /اسلاید ۲ را توضیح بده/);
+  assert.match(withPlaceholder.text, /متن آزمایشی/);
+  assert.equal((withPlaceholder.text.match(/متن آزمایشی/g) || []).length, 1);
+
+  const withoutPlaceholder = SA.formatSlidePrompt({
+    prompt: "این اسلاید را ساده توضیح بده.",
+    filePage: 4,
+    printedPage: null,
+    slideText: "متن دوم",
+  });
+  assert.equal(withoutPlaceholder.ok, true);
+  assert.match(withoutPlaceholder.text, /\[اسلاید ۴\]/);
+  assert.match(withoutPlaceholder.text, /متن دوم/);
+});
+

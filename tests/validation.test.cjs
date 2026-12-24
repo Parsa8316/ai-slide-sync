@@ -320,3 +320,27 @@ test("selectTargetAiTab targets exactly one tab with deterministic priority", ()
   // Empty array returns null
   assert.equal(V.selectTargetAiTab({ aiTabs: [] }), null);
 });
+
+test("validatePageChangedMessage accepts positive and negative scrollOffsetPx", () => {
+  const positive = V.validatePageChangedMessage({ filePage: 1, scrollOffsetPx: 5 });
+  const negative = V.validatePageChangedMessage({ filePage: 1, scrollOffsetPx: -12 });
+  const defaulted = V.validatePageChangedMessage({ filePage: 1 });
+
+  assert.equal(positive.ok, true);
+  assert.equal(positive.data.scrollOffsetPx, 5);
+  assert.equal(negative.ok, true);
+  assert.equal(negative.data.scrollOffsetPx, -12);
+  assert.equal(defaulted.ok, true);
+  assert.equal(defaulted.data.scrollOffsetPx, 0);
+
+  const baseSignature = V.buildSyncSignature({ filePage: 1, scrollOffsetPx: 0 });
+  const adjustedSignature = V.buildSyncSignature({ filePage: 1, scrollOffsetPx: 5 });
+  assert.notEqual(baseSignature, adjustedSignature);
+});
+
+test("validatePageChangedMessage rejects unsafe scrollOffsetPx values", () => {
+  assert.equal(V.validatePageChangedMessage({ filePage: 1, scrollOffsetPx: 501 }).reason, "invalid_scroll_offset");
+  assert.equal(V.validatePageChangedMessage({ filePage: 1, scrollOffsetPx: -501 }).reason, "invalid_scroll_offset");
+  assert.equal(V.validatePageChangedMessage({ filePage: 1, scrollOffsetPx: "5" }).reason, "invalid_scroll_offset");
+});
+
