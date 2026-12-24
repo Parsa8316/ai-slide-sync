@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Slide Sync",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "description": "همگام‌سازی خودکار صفحه PDF با چت هوش مصنوعی و ذخیره آخرین صفحه",
   "permissions": [
     "activeTab",

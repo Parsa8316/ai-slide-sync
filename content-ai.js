@@ -80,20 +80,73 @@
 
   const FALLBACK_CANDIDATE_SELECTOR = "div, span";
 
-  const BLOCK_TARGET_SELECTOR = "h1, h2, h3, h4, h5, h6, p, li, [role='heading']";
+  // const BLOCK_TARGET_SELECTOR =
+  //   "h1, h2, h3, h4, h5, h6, p, li, [role='heading']";
 
-  let latestSyncMsg = null;
-  const latestSyncByFileKey = new Map();
+  // let latestSyncMsg = null;
+  // const latestSyncByFileKey = new Map();
   let activeScrollOffsetPx = 0;
   let autoContinueRetryTimer = null;
   let autoContinueRetryKey = "";
   let autoContinueRetryDeadline = 0;
   let autoContinueRetryNoticeShown = false;
   let conversationEpoch = 0;
+  const MAX_CACHED_SYNC_FILES = 20;
+  const MAX_FALLBACK_BLOCK_TEXT_LEN = 260;
+
+  const HEADING_TARGET_SELECTOR = "h1, h2, h3, h4, h5, h6, [role='heading']";
+  const TEXT_BLOCK_TARGET_SELECTOR = "p, li";
+  const BLOCK_TARGET_SELECTOR = `${HEADING_TARGET_SELECTOR}, ${TEXT_BLOCK_TARGET_SELECTOR}`;
+  const INLINE_MATCH_TAGS = new Set([
+    "SPAN",
+    "STRONG",
+    "B",
+    "EM",
+    "I",
+    "MARK",
+    "SMALL",
+    "ABBR",
+    "CODE",
+  ]);
+  const FALLBACK_BLOCK_TAGS = new Set([
+    "DIV",
+    "SECTION",
+    "ARTICLE",
+    "DT",
+    "DD",
+    "FIGCAPTION",
+    "SUMMARY",
+    "CAPTION",
+    "TD",
+    "TH",
+  ]);
+  const SECTION_OR_BLOCK_CHILD_SELECTOR = [
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "[role='heading']",
+    "p",
+    "li",
+    "ul",
+    "ol",
+    "table",
+    "section",
+    "article",
+    "blockquote",
+    "pre",
+  ].join(", ");
+
+  let latestSyncMsg = null;
+  let latestSyncSnapshot = null;
+  const syncCacheByFileKey = new Map();
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (
       areaName === "local" &&
-      (changes.autoContinue?.newValue === false || changes.syncEnabled?.newValue === false)
+      (changes.autoContinue?.newValue === false ||
+        changes.syncEnabled?.newValue === false)
     ) {
       clearAutoContinueRetry();
     }
@@ -148,8 +201,11 @@
       clearAutoContinueRetry();
       conversationEpoch += 1;
       latestSyncMsg = null;
-      latestSyncByFileKey.clear();
-      debugLog("Conversation changed; reset Auto-continue policy state.");
+      latestSyncSnapshot = null;
+      syncCacheByFileKey.clear();
+      debugLog(
+        "Conversation changed; reset Auto-continue policy and match caches.",
+      );
     }
     return changed;
   }
@@ -204,7 +260,7 @@
       const exactSelector =
         "[data-chatgpt-assistant-response][data-final-response]";
       const exactMatches = Array.from(
-        document.querySelectorAll(exactSelector)
+        document.querySelectorAll(exactSelector),
       ).filter((el) => {
         if (!isVisible(el)) return false;
         if (el.closest(USER_MESSAGE_SELECTOR)) return false;
@@ -304,10 +360,238 @@
     return candidates;
   }
 
+  function getMessageScopeInfo(el, messageContainers) {
+    if (
+      !el ||
+      !Array.isArray(messageContainers) ||
+      messageContainers.length === 0
+    ) {
+      return {
+        messageIndex: -1,
+        messageTextSig: "",
+      };
+    }
+
+    for (let i = 0; i < messageContainers.length; i++) {
+      const message = messageContainers[i];
+
+      if (message && (message === el || message.contains(el))) {
+        const normalizedText = M.normalizeText(getCleanTextContent(message));
+
+        const messageTextSig = [
+          normalizedText.slice(0, 120),
+          normalizedText.slice(-120),
+          normalizedText.length,
+        ].join("|");
+
+        return {
+          messageIndex: i,
+          messageTextSig,
+        };
+      }
+    }
+
+    return {
+      messageIndex: -1,
+      messageTextSig: "",
+    };
+  }
+
+  function countLeadingSlideHeadings(text) {
+    const lines = String(text || "").split(/\n+/);
+    let count = 0;
+    for (const line of lines) {
+      const trimmed = M.normalizeText(line);
+      if (!trimmed) continue;
+      if (M.extractLeadingSlideRange(trimmed)) {
+        count += 1;
+        if (count >= 2) return count;
+      }
+    }
+    return count;
+  }
+
+  function elementMatchesText(el, matcherFn, checkPrefixOnly) {
+    const rawText = getCleanTextContent(el);
+    if (!rawText) return null;
+    const fullText = M.normalizeText(rawText);
+    if (!fullText) return null;
+    if (!checkPrefixOnly && fullText.length > 350) return null;
+    const sample = checkPrefixOnly ? fullText.slice(0, 160) : fullText;
+    const matchRes = matcherFn(sample, fullText);
+    if (!matchRes || !matchRes.matched) return null;
+    return { fullText, exact: matchRes.exact !== false };
+  }
+
+  function isCompositeFallbackContainer(
+    el,
+    matcherFn,
+    { checkPrefixOnly = false, scanRoots = [] } = {},
+  ) {
+    if (!el || el.nodeType !== 1) return true;
+    const rawText = getCleanTextContent(el);
+    if (!rawText) return true;
+
+    const maxLen = checkPrefixOnly ? MAX_FALLBACK_BLOCK_TEXT_LEN : 350;
+    if (rawText.length > maxLen) return true;
+
+    // Never select a wrapper containing semantic headings, paragraphs, lists, or sections.
+    if (el.querySelector && el.querySelector(SECTION_OR_BLOCK_CHILD_SELECTOR)) {
+      return true;
+    }
+
+    if (countLeadingSlideHeadings(rawText) >= 2) {
+      return true;
+    }
+
+    const childBlocks = Array.from(el.children || []).filter((child) => {
+      if (!child || child.nodeType !== 1) return false;
+      if (isOwnUiNode(child)) return false;
+      if (!FALLBACK_BLOCK_TAGS.has(child.tagName)) return false;
+      return getCleanTextContent(child).length > 0;
+    });
+
+    let childSlideHeadingCount = 0;
+    for (const child of childBlocks) {
+      if (elementMatchesText(child, matcherFn, checkPrefixOnly)) {
+        return true;
+      }
+      const childNorm = M.normalizeText(getCleanTextContent(child));
+      if (childNorm && M.extractLeadingSlideRange(childNorm)) {
+        childSlideHeadingCount += 1;
+        if (childSlideHeadingCount >= 2) return true;
+      }
+    }
+
+    if (scanRoots.includes(el) && childBlocks.length > 0) {
+      return true;
+    }
+    if (
+      childBlocks.length === 1 &&
+      getCleanTextContent(childBlocks[0]).length > 100
+    ) {
+      return true;
+    }
+    if (childBlocks.length >= 2 && rawText.length > 140) {
+      return true;
+    }
+
+    return false;
+  }
+
+  function resolveTargetBlock(
+    matchedEl,
+    matcherFn,
+    { checkPrefixOnly = false, scanRoots = [] } = {},
+  ) {
+    if (!matchedEl || matchedEl.nodeType !== 1) return null;
+    if (matchedEl.id === "ai-slide-sync-toast") return null;
+    if (matchedEl.closest(USER_MESSAGE_SELECTOR)) return null;
+    if (matchedEl.closest(EXCLUDED_SELECTOR)) return null;
+
+    // Priority 1: semantic heading (h1..h6, [role="heading"])
+    const headingEl = matchedEl.closest(HEADING_TARGET_SELECTOR);
+    if (
+      headingEl &&
+      !headingEl.closest(USER_MESSAGE_SELECTOR) &&
+      !headingEl.closest(EXCLUDED_SELECTOR)
+    ) {
+      const headingMatch = elementMatchesText(
+        headingEl,
+        matcherFn,
+        checkPrefixOnly,
+      );
+      if (headingMatch && isVisible(headingEl)) {
+        return {
+          item: headingEl,
+          text: headingMatch.fullText.slice(0, 350),
+          exact: headingMatch.exact,
+          priority: 1,
+        };
+      }
+    }
+
+    // Priority 2: semantic text block (p, li) ONLY if its own text matches.
+    const textBlockEl = matchedEl.closest(TEXT_BLOCK_TARGET_SELECTOR);
+    if (
+      textBlockEl &&
+      !textBlockEl.closest(USER_MESSAGE_SELECTOR) &&
+      !textBlockEl.closest(EXCLUDED_SELECTOR)
+    ) {
+      const blockMatch = elementMatchesText(
+        textBlockEl,
+        matcherFn,
+        checkPrefixOnly,
+      );
+      if (blockMatch && isVisible(textBlockEl)) {
+        return {
+          item: textBlockEl,
+          text: blockMatch.fullText.slice(0, 350),
+          exact: blockMatch.exact,
+          priority: 2,
+        };
+      }
+      // Mid-sentence inline match inside p/li whose own text does not start with slide prefix.
+      return null;
+    }
+
+    // Priority 3 (fallback): smallest non-composite block ancestor.
+    // Inline tags (span, strong, b, ...) must never become final scroll targets.
+    let curr = matchedEl;
+    while (
+      curr &&
+      curr !== document.body &&
+      curr !== document.documentElement
+    ) {
+      if (
+        curr.closest(USER_MESSAGE_SELECTOR) ||
+        curr.closest(EXCLUDED_SELECTOR)
+      ) {
+        return null;
+      }
+
+      if (INLINE_MATCH_TAGS.has(curr.tagName)) {
+        curr = curr.parentElement;
+        continue;
+      }
+
+      if (FALLBACK_BLOCK_TAGS.has(curr.tagName)) {
+        if (
+          isCompositeFallbackContainer(curr, matcherFn, {
+            checkPrefixOnly,
+            scanRoots,
+          })
+        ) {
+          return null;
+        }
+        const fallbackMatch = elementMatchesText(
+          curr,
+          matcherFn,
+          checkPrefixOnly,
+        );
+        if (fallbackMatch && isVisible(curr)) {
+          return {
+            item: curr,
+            text: fallbackMatch.fullText.slice(0, 350),
+            exact: fallbackMatch.exact,
+            priority: 3,
+          };
+        }
+      }
+
+      if (scanRoots.includes(curr)) {
+        return null;
+      }
+      curr = curr.parentElement;
+    }
+
+    return null;
+  }
+
   function scanCandidatesWithMatcher(
     candidates,
     matcherFn,
-    { checkPrefixOnly = false, isFallbackTags = false } = {}
+    { checkPrefixOnly = false, isFallbackTags = false, scanRoots = [] } = {},
   ) {
     const matchedEntries = [];
 
@@ -319,8 +603,8 @@
       const rawText = getCleanTextContent(el);
       if (!rawText) continue;
 
-      // Avoid matching massive outer wrapper divs in fallback div/span pass
-      if (isFallbackTags && rawText.length > 400) continue;
+      if (isFallbackTags && rawText.length > MAX_FALLBACK_BLOCK_TEXT_LEN)
+        continue;
 
       const fullText = M.normalizeText(rawText);
       if (!fullText) continue;
@@ -342,75 +626,107 @@
 
     if (matchedEntries.length === 0) return [];
 
-    // Keep only deepest matched elements (checks full descendant containment, not just direct children)
     const leafEntries = matchedEntries.filter(
       (entry) =>
         !matchedEntries.some(
-          (other) => other.el !== entry.el && entry.el.contains(other.el)
-        )
+          (other) => other.el !== entry.el && entry.el.contains(other.el),
+        ),
     );
 
     const byTarget = new Map();
     for (const entry of leafEntries) {
-      const targetEl = entry.el.closest(BLOCK_TARGET_SELECTOR) || entry.el;
-      const existing = byTarget.get(targetEl);
+      const resolved = resolveTargetBlock(entry.el, matcherFn, {
+        checkPrefixOnly,
+        scanRoots,
+      });
+      if (!resolved) continue;
+
+      const existing = byTarget.get(resolved.item);
       if (!existing) {
-        const blockText = M.normalizeText(getCleanTextContent(targetEl)).slice(0, 350);
-        byTarget.set(targetEl, {
-          item: targetEl,
-          text: blockText || entry.text,
-          exact: entry.exact,
-        });
-      } else if (entry.exact && !existing.exact) {
-        existing.exact = true;
+        byTarget.set(resolved.item, resolved);
+      } else {
+        if (resolved.exact && !existing.exact) existing.exact = true;
+        if (resolved.priority < existing.priority)
+          existing.priority = resolved.priority;
       }
     }
 
     return Array.from(byTarget.values());
   }
 
-  function findAllMatches(matcherFn, { checkPrefixOnly = false, root = document } = {}) {
+  function findAllMatches(
+    matcherFn,
+    { checkPrefixOnly = false, root = document } = {},
+  ) {
     const roots = root === document ? getAiMessageContainers() : [root];
     const scanRoots = roots.length > 0 ? roots : [document];
 
     const semanticCandidates = collectCandidates(
       scanRoots,
-      SEMANTIC_CANDIDATE_SELECTOR
+      SEMANTIC_CANDIDATE_SELECTOR,
     );
-    const semanticResults = scanCandidatesWithMatcher(semanticCandidates, matcherFn, {
-      checkPrefixOnly,
-      isFallbackTags: false,
-    });
+    const semanticResults = scanCandidatesWithMatcher(
+      semanticCandidates,
+      matcherFn,
+      {
+        checkPrefixOnly,
+        isFallbackTags: false,
+        scanRoots,
+      },
+    );
 
-    // Always scan div/span too: a semantic result must not hide another valid
-    // heading rendered by a provider inside a non-semantic wrapper.
     const fallbackCandidates = collectCandidates(
       scanRoots,
-      FALLBACK_CANDIDATE_SELECTOR
+      FALLBACK_CANDIDATE_SELECTOR,
     );
-    const fallbackResults = scanCandidatesWithMatcher(fallbackCandidates, matcherFn, {
-      checkPrefixOnly,
-      isFallbackTags: true,
-    });
+    const fallbackResults = scanCandidatesWithMatcher(
+      fallbackCandidates,
+      matcherFn,
+      {
+        checkPrefixOnly,
+        isFallbackTags: true,
+        scanRoots,
+      },
+    );
 
     const byElement = new Map();
     for (const entry of [...semanticResults, ...fallbackResults]) {
       const existing = byElement.get(entry.item);
       if (!existing) {
         byElement.set(entry.item, { ...entry });
-      } else if (entry.exact && !existing.exact) {
-        existing.exact = true;
+      } else {
+        if (entry.exact && !existing.exact) existing.exact = true;
+        if (entry.priority < existing.priority)
+          existing.priority = entry.priority;
       }
     }
 
-    const results = Array.from(byElement.values());
+    // Drop any wrapper target that contains another more specific matched target.
+    const merged = Array.from(byElement.values());
+    const results = merged.filter(
+      (entry) =>
+        !merged.some(
+          (other) =>
+            other.item !== entry.item &&
+            typeof entry.item.contains === "function" &&
+            entry.item.contains(other.item),
+        ),
+    );
+
     results.sort((a, b) => {
       if (a.item === b.item || !a.item?.compareDocumentPosition) return 0;
       const position = a.item.compareDocumentPosition(b.item);
-      if (position & 4) return -1; // b follows a, so a is earlier in DOM order.
+      if (position & 4) return -1;
       if (position & 2) return 1;
       return 0;
     });
+
+    const messageContainers = root === document ? roots : [];
+    for (const entry of results) {
+      const scope = getMessageScopeInfo(entry.item, messageContainers);
+      entry.messageIndex = scope.messageIndex;
+      entry.messageTextSig = scope.messageTextSig;
+    }
 
     debugLog("Match search:", {
       roots: scanRoots.length,
@@ -423,23 +739,425 @@
   }
 
   function buildResolvedMatch(matches, label, targetNum, requestedIndex = 0) {
-    const elements = Array.isArray(matches)
-      ? matches.map((entry) => entry?.item).filter((el) => el && el.isConnected)
+    const ordinalByMessage = new Map();
+
+    const entries = Array.isArray(matches)
+      ? matches
+          .filter((entry) => entry?.item && entry.item.isConnected)
+          .map((entry) => {
+            const text =
+              typeof entry.text === "string" && entry.text
+                ? entry.text
+                : M.normalizeText(getCleanTextContent(entry.item)).slice(
+                    0,
+                    350,
+                  );
+
+            const messageIndex = Number.isSafeInteger(entry.messageIndex)
+              ? entry.messageIndex
+              : -1;
+
+            let messageMatchOrdinal = -1;
+
+            if (messageIndex >= 0) {
+              messageMatchOrdinal = ordinalByMessage.get(messageIndex) || 0;
+
+              ordinalByMessage.set(messageIndex, messageMatchOrdinal + 1);
+            }
+
+            return {
+              el: entry.item,
+              text,
+              prefixKey: text.slice(0, 80),
+              exact: entry.exact !== false,
+              messageIndex,
+              messageTextSig:
+                typeof entry.messageTextSig === "string"
+                  ? entry.messageTextSig
+                  : "",
+              messageMatchOrdinal,
+            };
+          })
       : [];
-    const safeIndex = elements.length
-      ? Math.min(Math.max(Number.isSafeInteger(requestedIndex) ? requestedIndex : 0, 0), elements.length - 1)
+
+    const safeIndex = entries.length
+      ? Math.min(
+          Math.max(
+            Number.isSafeInteger(requestedIndex) ? requestedIndex : 0,
+            0,
+          ),
+          entries.length - 1,
+        )
       : 0;
+
     return {
-      el: elements[safeIndex] || null,
+      el: entries[safeIndex]?.el || null,
       label,
       targetNum,
-      matches: elements,
-      matchCount: elements.length,
+      matches: entries.map((entry) => entry.el),
+      matchEntries: entries,
+      matchCount: entries.length,
       matchIndex: safeIndex,
     };
   }
+  function clampScrollOffsetPx(value) {
+    return Number.isSafeInteger(value)
+      ? Math.min(
+          Math.max(value, V.MIN_SCROLL_OFFSET_PX),
+          V.MAX_SCROLL_OFFSET_PX,
+        )
+      : 0;
+  }
 
-  function resolveMatch({ filePage, printedPage, mode, offset, matchIndex = 0 }) {
+  function storeSyncSnapshot(payload, resolved) {
+    const snapshot = {
+      payload: { ...payload },
+      label: resolved.label,
+      targetNum: resolved.targetNum,
+      scrollOffsetPx: clampScrollOffsetPx(payload.scrollOffsetPx),
+      matches: Array.isArray(resolved.matchEntries)
+        ? resolved.matchEntries.map((entry) => ({ ...entry }))
+        : [],
+    };
+
+    latestSyncMsg = snapshot.payload;
+    latestSyncSnapshot = snapshot;
+
+    if (payload.fileKey) {
+      syncCacheByFileKey.delete(payload.fileKey);
+      syncCacheByFileKey.set(payload.fileKey, snapshot);
+      while (syncCacheByFileKey.size > MAX_CACHED_SYNC_FILES) {
+        const oldestKey = syncCacheByFileKey.keys().next().value;
+        syncCacheByFileKey.delete(oldestKey);
+      }
+    }
+
+    return snapshot;
+  }
+
+  function getCachedSnapshot(fileKey) {
+    if (fileKey) {
+      const snap = syncCacheByFileKey.get(fileKey);
+      if (
+        !snap ||
+        (snap.payload?.fileKey && snap.payload.fileKey !== fileKey)
+      ) {
+        return null;
+      }
+      return snap;
+    }
+    return latestSyncSnapshot;
+  }
+
+  function focusMatchEntry(
+    el,
+    { label, matchCount, matchIndex, scrollOffsetPx, toastPrefix = "" },
+  ) {
+    activeScrollOffsetPx = clampScrollOffsetPx(scrollOffsetPx);
+    scrollToWithOffset(el);
+    if (!isAIGenerating()) {
+      highlightElement(el);
+    }
+    const preview = M.normalizeText(getCleanTextContent(el)).slice(0, 44);
+    const occurrenceNote =
+      matchCount > 1
+        ? ` • ${matchCount} مورد پیدا شد؛ مورد ${matchIndex + 1} نمایش داده شد`
+        : "";
+    showToast(`✓ ${toastPrefix}${label} ← «${preview}»${occurrenceNote}`, true);
+  }
+
+  function performSync(msg, toastPrefix = "", requestedMatchIndex = 0) {
+    activeScrollOffsetPx = clampScrollOffsetPx(msg.scrollOffsetPx);
+
+    const resolved = resolveMatch({ ...msg, matchIndex: requestedMatchIndex });
+    const { el, label, matchCount = 0, matchIndex = 0 } = resolved;
+    debugLog("Sync resolved:", {
+      filePage: msg.filePage,
+      mode: msg.mode,
+      label,
+      found: Boolean(el),
+      matchCount,
+      matchIndex,
+    });
+
+    if (el) {
+      focusMatchEntry(el, {
+        label,
+        matchCount,
+        matchIndex,
+        scrollOffsetPx: activeScrollOffsetPx,
+        toastPrefix,
+      });
+    } else {
+      showToast(`پیدا نشد: ${label}`, false);
+    }
+
+    return resolved;
+  }
+
+  function recoverDisconnectedMatch(cachedEntry, snapshot, requestedIndex) {
+    if (!cachedEntry || !snapshot?.payload) return null;
+
+    const cachedMatches = Array.isArray(snapshot.matches)
+      ? snapshot.matches
+      : [];
+
+    // عناصر متصل سایر نتایج نباید به‌جای نتیجه فعلی انتخاب شوند.
+    const otherConnectedEls = new Set(
+      cachedMatches
+        .filter(
+          (match, index) =>
+            index !== requestedIndex && match?.el && match.el.isConnected,
+        )
+        .map((match) => match.el),
+    );
+
+    // جست‌وجوی مجدد فقط برای بازیابی عنصر جداشده است.
+    const freshResolved = resolveMatch({
+      ...snapshot.payload,
+      matchIndex: 0,
+    });
+
+    const candidates = Array.isArray(freshResolved.matchEntries)
+      ? freshResolved.matchEntries.filter(
+          (candidate) =>
+            candidate?.el &&
+            candidate.el.isConnected &&
+            !otherConnectedEls.has(candidate.el),
+        )
+      : [];
+
+    if (candidates.length === 0) return null;
+
+    const wantedText = M.normalizeText(cachedEntry.text || "");
+
+    const wantedPrefix = M.normalizeText(
+      cachedEntry.prefixKey || wantedText.slice(0, 80),
+    );
+
+    const wantedMessageIndex = Number.isSafeInteger(cachedEntry.messageIndex)
+      ? cachedEntry.messageIndex
+      : -1;
+
+    const wantedMessageSignature = cachedEntry.messageTextSig || "";
+
+    const wantedOrdinal = Number.isSafeInteger(cachedEntry.messageMatchOrdinal)
+      ? cachedEntry.messageMatchOrdinal
+      : -1;
+
+    const exactText = (candidate) =>
+      Boolean(wantedText) &&
+      M.normalizeText(candidate.text || "") === wantedText;
+
+    const samePrefix = (candidate) =>
+      Boolean(wantedPrefix) &&
+      (candidate.prefixKey === wantedPrefix ||
+        M.normalizeText(candidate.text || "").startsWith(wantedPrefix));
+
+    const sameMessageIndex = (candidate) =>
+      wantedMessageIndex >= 0 && candidate.messageIndex === wantedMessageIndex;
+
+    const sameMessageSignature = (candidate) =>
+      Boolean(wantedMessageSignature) &&
+      candidate.messageTextSig === wantedMessageSignature;
+
+    const sameOrdinal = (candidate) =>
+      wantedOrdinal >= 0 && candidate.messageMatchOrdinal === wantedOrdinal;
+
+    // فقط زمانی نتیجه را می‌پذیریم که دقیقاً یک گزینه باقی مانده باشد.
+    const unique = (pool) => (pool.length === 1 ? pool[0] : null);
+
+    const attempts = [
+      // 1. تطبیق دقیق متن، پیام و ترتیب نتیجه
+      candidates.filter(
+        (candidate) =>
+          exactText(candidate) &&
+          sameMessageSignature(candidate) &&
+          sameMessageIndex(candidate) &&
+          sameOrdinal(candidate),
+      ),
+
+      // 2. متن و هویت پیام، بدون وابستگی به ترتیب
+      candidates.filter(
+        (candidate) =>
+          exactText(candidate) &&
+          sameMessageSignature(candidate) &&
+          sameMessageIndex(candidate),
+      ),
+
+      // 3. متن و هویت پیام، حتی اگر اندیس پیام تغییر کرده باشد
+      candidates.filter(
+        (candidate) =>
+          exactText(candidate) &&
+          sameMessageSignature(candidate) &&
+          sameOrdinal(candidate),
+      ),
+
+      candidates.filter(
+        (candidate) => exactText(candidate) && sameMessageSignature(candidate),
+      ),
+
+      // 4. تطبیق در همان پیام؛ تکرار متن در پیام‌های دیگر مهم نیست.
+      candidates.filter(
+        (candidate) =>
+          exactText(candidate) &&
+          sameMessageIndex(candidate) &&
+          sameOrdinal(candidate),
+      ),
+
+      candidates.filter(
+        (candidate) => exactText(candidate) && sameMessageIndex(candidate),
+      ),
+
+      // 5. فقط اگر متن در کل نتایج یکتا باشد.
+      candidates.filter(exactText),
+
+      // 6. بازیابی بر اساس پیشوند، با همان اولویت‌های هویتی
+      candidates.filter(
+        (candidate) =>
+          samePrefix(candidate) &&
+          sameMessageSignature(candidate) &&
+          sameMessageIndex(candidate) &&
+          sameOrdinal(candidate),
+      ),
+
+      candidates.filter(
+        (candidate) =>
+          samePrefix(candidate) &&
+          sameMessageSignature(candidate) &&
+          sameMessageIndex(candidate),
+      ),
+
+      candidates.filter(
+        (candidate) =>
+          samePrefix(candidate) &&
+          sameMessageIndex(candidate) &&
+          sameOrdinal(candidate),
+      ),
+
+      candidates.filter(
+        (candidate) => samePrefix(candidate) && sameMessageIndex(candidate),
+      ),
+
+      candidates.filter(
+        (candidate) => samePrefix(candidate) && sameMessageSignature(candidate),
+      ),
+
+      candidates.filter(samePrefix),
+    ];
+
+    for (const pool of attempts) {
+      const recovered = unique(pool);
+
+      if (recovered) {
+        return recovered;
+      }
+    }
+
+    // اگر تطبیق مطمئن نیست، هرگز یک عنوان تصادفی انتخاب نکن.
+    return null;
+  }
+
+  function selectCachedMatch(fileKey, requestedIndex) {
+    ensureConversationFresh();
+
+    if (
+      !Number.isSafeInteger(requestedIndex) ||
+      requestedIndex < 0 ||
+      requestedIndex > 1000
+    ) {
+      return {
+        ok: false,
+        found: false,
+        stale: true,
+        reason: "invalid_or_stale_match_selection",
+        message:
+          "انتخاب نتیجه نامعتبر یا منقضی شده است؛ لطفاً دوباره همگام‌سازی کنید.",
+      };
+    }
+
+    const snapshot = getCachedSnapshot(fileKey);
+    if (
+      !snapshot ||
+      !Array.isArray(snapshot.matches) ||
+      requestedIndex >= snapshot.matches.length
+    ) {
+      return {
+        ok: false,
+        found: false,
+        stale: true,
+        reason: "invalid_or_stale_match_selection",
+        message: "فهرست نتایج منقضی شده است؛ لطفاً دوباره همگام‌سازی کنید.",
+      };
+    }
+
+    const entry = snapshot.matches[requestedIndex];
+    const matchCount = snapshot.matches.length;
+
+    if (entry?.el && entry.el.isConnected) {
+      focusMatchEntry(entry.el, {
+        label: snapshot.label,
+        matchCount,
+        matchIndex: requestedIndex,
+        scrollOffsetPx: snapshot.scrollOffsetPx,
+      });
+      return {
+        ok: true,
+        found: true,
+        label: snapshot.label,
+        targetNum: snapshot.targetNum,
+        matchCount,
+        matchIndex: requestedIndex,
+      };
+    }
+
+    const recovered = recoverDisconnectedMatch(entry, snapshot, requestedIndex);
+    if (recovered && recovered.el && recovered.el.isConnected) {
+      snapshot.matches[requestedIndex] = { ...recovered };
+      focusMatchEntry(recovered.el, {
+        label: snapshot.label,
+        matchCount,
+        matchIndex: requestedIndex,
+        scrollOffsetPx: snapshot.scrollOffsetPx,
+      });
+      return {
+        ok: true,
+        found: true,
+        recovered: true,
+        label: snapshot.label,
+        targetNum: snapshot.targetNum,
+        matchCount,
+        matchIndex: requestedIndex,
+      };
+    }
+
+    // Snapshot را حفظ می‌کنیم تا اگر DOM به‌صورت موقت در حال بازسازی بود،
+    // انتخاب بعدی بتواند دوباره برای بازیابی امن تلاش کند.
+    // if (fileKey) {
+    //   syncCacheByFileKey.delete(fileKey);
+    // }
+    // if (latestSyncSnapshot === snapshot) {
+    //   latestSyncSnapshot = null;
+    // }
+    const staleMsg =
+      "نتیجه قبلی در صفحه تغییر کرده است؛ لطفاً دوباره همگام‌سازی کنید.";
+    showToast(staleMsg, false);
+    return {
+      ok: false,
+      found: false,
+      stale: true,
+      reason: "stale_match_selection",
+      message: staleMsg,
+    };
+  }
+
+  function resolveMatch({
+    filePage,
+    printedPage,
+    mode,
+    offset,
+    matchIndex = 0,
+  }) {
     const safeOffset = Number.isSafeInteger(offset) ? offset : 0;
     const rawTarget = filePage + safeOffset;
     const targetNum = M.toSafeSlideNum(rawTarget);
@@ -456,9 +1174,14 @@
           matched: M.matchInFileLabel(fullText, targetNum),
           exact: true,
         }),
-        { checkPrefixOnly: false }
+        { checkPrefixOnly: false },
       );
-      return buildResolvedMatch(matches, `در فایل: ${targetNum}${offsetStr}`, targetNum, matchIndex);
+      return buildResolvedMatch(
+        matches,
+        `در فایل: ${targetNum}${offsetStr}`,
+        targetNum,
+        matchIndex,
+      );
     }
 
     if (mode === "printed") {
@@ -468,7 +1191,7 @@
           [],
           `شماره چاپ‌شده روی صفحه ${filePage} پیدا نشد`,
           null,
-          0
+          0,
         );
       }
 
@@ -477,13 +1200,13 @@
           matched: M.matchInFileLabel(fullText, safePrinted),
           exact: true,
         }),
-        { checkPrefixOnly: false }
+        { checkPrefixOnly: false },
       );
 
       if (matches.length === 0) {
         matches = findAllMatches(
           (sample) => M.matchSlidePrefix(sample, safePrinted),
-          { checkPrefixOnly: true }
+          { checkPrefixOnly: true },
         );
       }
 
@@ -491,7 +1214,7 @@
         matches,
         `شماره روی اسلاید: ${safePrinted}`,
         safePrinted,
-        matchIndex
+        matchIndex,
       );
     }
 
@@ -502,14 +1225,14 @@
 
     const matches = findAllMatches(
       (sample) => M.matchSlidePrefix(sample, targetNum),
-      { checkPrefixOnly: true }
+      { checkPrefixOnly: true },
     );
 
     return buildResolvedMatch(
       matches,
       `اسلاید ${targetNum}${offsetStr}`,
       targetNum,
-      matchIndex
+      matchIndex,
     );
   }
 
@@ -622,7 +1345,7 @@
 
   function scrollToWithOffset(
     el,
-    offsetPx = SCROLL_TOP_OFFSET + activeScrollOffsetPx
+    offsetPx = SCROLL_TOP_OFFSET + activeScrollOffsetPx,
   ) {
     const container = findScrollableAncestor(el);
     if (container) {
@@ -793,7 +1516,7 @@
           !el.disabled &&
           !el.readOnly &&
           el.getAttribute("aria-disabled") !== "true" &&
-          !el.closest('[hidden], [aria-hidden="true"]')
+          !el.closest('[hidden], [aria-hidden="true"]'),
       );
 
       if (valid.length > 0) {
@@ -821,7 +1544,7 @@
     let node = input.parentElement;
     for (let depth = 0; node && node !== document.body && depth < 6; depth++) {
       const hasMessages = node.querySelector(
-        "model-response, [data-message-author-role='assistant'], .ds-markdown, .font-claude-message"
+        "model-response, [data-message-author-role='assistant'], .ds-markdown, .font-claude-message",
       );
       if (hasMessages) break;
 
@@ -955,7 +1678,7 @@
           composed: true,
           inputType: "insertText",
           data: text,
-        })
+        }),
       );
       input.dispatchEvent(new Event("change", { bubbles: true }));
       return;
@@ -990,12 +1713,16 @@
           composed: true,
           inputType: "insertText",
           data: text,
-        })
+        }),
       );
     }
   }
 
-  async function triggerSendAction(input, prevContainerCount, maxWaitAttempts = 10) {
+  async function triggerSendAction(
+    input,
+    prevContainerCount,
+    maxWaitAttempts = 10,
+  ) {
     let sendBtn = null;
     for (let attempt = 0; attempt < maxWaitAttempts; attempt++) {
       await sleep(100);
@@ -1014,7 +1741,7 @@
           which: 13,
           bubbles: true,
           cancelable: true,
-        })
+        }),
       );
     }
 
@@ -1061,7 +1788,10 @@
       for (const mutation of mutations) {
         if (mutation.type === "characterData") {
           delta += Math.max(1, (mutation.target.nodeValue || "").length);
-        } else if (mutation.type === "childList" && mutation.addedNodes.length > 0) {
+        } else if (
+          mutation.type === "childList" &&
+          mutation.addedNodes.length > 0
+        ) {
           for (const node of mutation.addedNodes) {
             if (
               node.id === "ai-slide-sync-toast" ||
@@ -1123,14 +1853,14 @@
     }
   }
 
-
   function findPdfFilenameMatch(fileName) {
     const normalizedName = M.normalizeText(fileName).toLowerCase();
     if (!normalizedName || normalizedName.length < 5) return false;
 
     const baseName = normalizedName.replace(/\.[a-z0-9]{1,8}$/i, "");
     const tokens = [normalizedName];
-    if (baseName.length >= 5 && baseName !== normalizedName) tokens.push(baseName);
+    if (baseName.length >= 5 && baseName !== normalizedName)
+      tokens.push(baseName);
 
     const selector = [
       USER_MESSAGE_SELECTOR,
@@ -1159,7 +1889,7 @@
       ];
       try {
         const descendants = node.querySelectorAll(
-          "[aria-label], [title], [data-filename], [data-file-name]"
+          "[aria-label], [title], [data-filename], [data-file-name]",
         );
         for (let i = 0; i < Math.min(descendants.length, 40); i++) {
           const child = descendants[i];
@@ -1167,7 +1897,7 @@
             child.getAttribute("aria-label") || "",
             child.getAttribute("title") || "",
             child.getAttribute("data-filename") || "",
-            child.getAttribute("data-file-name") || ""
+            child.getAttribute("data-file-name") || "",
           );
         }
       } catch {
@@ -1206,7 +1936,7 @@
       rawFound: Boolean(match.el),
       exact,
       isInLastMessage: Boolean(
-        trustedMatch && stats.lastMsgEl && stats.lastMsgEl.contains(match.el)
+        trustedMatch && stats.lastMsgEl && stats.lastMsgEl.contains(match.el),
       ),
       attachmentNameMatch: findPdfFilenameMatch(payload.fileName),
       isGenerating: isAIGenerating(),
@@ -1219,18 +1949,15 @@
 
   function performSync(msg, toastPrefix = "", requestedMatchIndex = 0) {
     const scrollOffset = Number.isSafeInteger(msg.scrollOffsetPx)
-      ? Math.min(Math.max(msg.scrollOffsetPx, V.MIN_SCROLL_OFFSET_PX), V.MAX_SCROLL_OFFSET_PX)
+      ? Math.min(
+          Math.max(msg.scrollOffsetPx, V.MIN_SCROLL_OFFSET_PX),
+          V.MAX_SCROLL_OFFSET_PX,
+        )
       : 0;
     activeScrollOffsetPx = scrollOffset;
 
     const resolved = resolveMatch({ ...msg, matchIndex: requestedMatchIndex });
-    const {
-      el,
-      label,
-      targetNum,
-      matchCount = 0,
-      matchIndex = 0,
-    } = resolved;
+    const { el, label, targetNum, matchCount = 0, matchIndex = 0 } = resolved;
     debugLog("Sync resolved:", {
       filePage: msg.filePage,
       mode: msg.mode,
@@ -1247,17 +1974,20 @@
         highlightElement(el);
       }
       const preview = M.normalizeText(getCleanTextContent(el)).slice(0, 44);
-      const occurrenceNote = matchCount > 1
-        ? ` • ${matchCount} مورد پیدا شد؛ مورد ${matchIndex + 1} نمایش داده شد`
-        : "";
-      showToast(`✓ ${toastPrefix}${label} ← «${preview}»${occurrenceNote}`, true);
+      const occurrenceNote =
+        matchCount > 1
+          ? ` • ${matchCount} مورد پیدا شد؛ مورد ${matchIndex + 1} نمایش داده شد`
+          : "";
+      showToast(
+        `✓ ${toastPrefix}${label} ← «${preview}»${occurrenceNote}`,
+        true,
+      );
     } else {
       showToast(`پیدا نشد: ${label}`, false);
     }
 
     return { el, label, targetNum, matchCount, matchIndex };
   }
-
 
   function notifyAutoContinueStatus(payload) {
     chrome.runtime
@@ -1310,7 +2040,10 @@
 
       if (Date.now() >= autoContinueRetryDeadline) {
         clearAutoContinueRetry();
-        showToast("Auto-continue به‌دلیل آماده‌نشدن کادر چت یا پاسخ، متوقف شد.", false);
+        showToast(
+          "Auto-continue به‌دلیل آماده‌نشدن کادر چت یا پاسخ، متوقف شد.",
+          false,
+        );
         return;
       }
 
@@ -1342,9 +2075,11 @@
       }
 
       const resolved = resolveMatch(current);
-      maybeAutoContinue(current, resolved.el, resolved.targetNum).catch((error) => {
-        debugLog("Auto-continue retry failed:", error);
-      });
+      maybeAutoContinue(current, resolved.el, resolved.targetNum).catch(
+        (error) => {
+          debugLog("Auto-continue retry failed:", error);
+        },
+      );
     }, 1000);
   }
 
@@ -1362,9 +2097,9 @@
     const stats = getLastAiSlideStats(msg.mode);
     const isInLastMessage = Boolean(
       !stats.usedFallback &&
-        matchedEl &&
-        stats.lastMsgEl &&
-        stats.lastMsgEl.contains(matchedEl)
+      matchedEl &&
+      stats.lastMsgEl &&
+      stats.lastMsgEl.contains(matchedEl),
     );
 
     const decision = AC.evaluateAutoContinue(
@@ -1386,7 +2121,7 @@
         maxConsecutive: AUTO_CONTINUE_MAX_CONSECUTIVE,
         cooldownMs: AUTO_CONTINUE_COOLDOWN_MS,
         now: Date.now(),
-      }
+      },
     );
 
     if (!decision.allow) {
@@ -1404,7 +2139,7 @@
     const snapshot = AC.markTriggerStarted(
       policyState,
       maxSlideBefore,
-      Date.now()
+      Date.now(),
     );
 
     const promptText = SA.resolveContinuePrompt(msg.continuePrompt);
@@ -1433,7 +2168,10 @@
       } else if (result.reason === "input_not_found") {
         scheduleAutoContinueRetry(msg, "input_not_found");
       } else if (result.reason === "send_not_confirmed") {
-        showToast(`ارسال «${shortPromptPreview}» تأیید نشد؛ کادر چت را بررسی کنید.`, false);
+        showToast(
+          `ارسال «${shortPromptPreview}» تأیید نشد؛ کادر چت را بررسی کنید.`,
+          false,
+        );
       } else {
         debugLog("Auto-continue failed:", result.reason);
       }
@@ -1450,7 +2188,7 @@
     showToast(
       `در حال ارسال «${shortPromptPreview}» (تا اسلاید ${maxSlideBefore} ترجمه شده)...`,
       true,
-      "#1565c0"
+      "#1565c0",
     );
 
     setTimeout(() => {
@@ -1474,7 +2212,10 @@
         // The composer may have cleared without the provider actually starting
         // a response. Do not resend automatically: that could duplicate a prompt.
         AC.markTriggerAborted(policyState, snapshot);
-        showToast("ارسال ثبت شد، اما شروع پاسخ تشخیص داده نشد؛ برای جلوگیری از ارسال تکراری، تلاش خودکار متوقف شد.", false);
+        showToast(
+          "ارسال ثبت شد، اما شروع پاسخ تشخیص داده نشد؛ برای جلوگیری از ارسال تکراری، تلاش خودکار متوقف شد.",
+          false,
+        );
         return;
       }
 
@@ -1484,16 +2225,20 @@
         policyState,
         maxSlideBefore,
         maxSlideAfter,
-        Date.now()
+        Date.now(),
       );
       madeProgress = completed.madeProgress;
 
       if (!madeProgress) {
-        debugLog("Auto-continue completed without slide progress; stalled guard active.");
+        debugLog(
+          "Auto-continue completed without slide progress; stalled guard active.",
+        );
       }
 
       if (latestSyncMsg) {
         finalSync = performSync(latestSyncMsg, "ادامه آماده شد • بازگشت به ");
+
+        storeSyncSnapshot(latestSyncMsg, finalSync);
       }
     } catch (error) {
       debugLog("Auto-continue generation wait failed:", error);
@@ -1516,8 +2261,36 @@
         fileKey: latestSyncMsg?.fileKey ?? msg.fileKey,
       });
     }
-  }
 
+    //     // در maybeAutoContinue بعد از پایان پاسخ:
+    //       if (latestSyncMsg) {
+    //         finalSync = performSync(latestSyncMsg, "ادامه آماده شد • بازگشت به ");
+    //         storeSyncSnapshot(latestSyncMsg, finalSync);
+    //       }
+
+    // // در listener پیام SYNC_TO_PAGE (جایگزین ذخیره در latestSyncByFileKey):
+    //       const syncResult = performSync(payload, "", 0);
+    //       storeSyncSnapshot(payload, syncResult);
+    //       scheduleHeadingAnnotation();
+    //       maybeAutoContinue(payload, syncResult.el, syncResult.targetNum).catch(() => {});
+
+    //       sendResponse({
+    //         ok: true,
+    //         found: Boolean(syncResult.el),
+    //         label: syncResult.label,
+    //         targetNum: syncResult.targetNum,
+    //         matchCount: syncResult.matchCount,
+    //         matchIndex: syncResult.matchIndex,
+    //         platform: getPlatform(),
+    //       });
+    //       return false;
+
+    // // در listener پیام SELECT_SYNC_MATCH:
+    //     if (msg.type === "SELECT_SYNC_MATCH") {
+    //       sendResponse(selectCachedMatch(msg.fileKey || null, msg.matchIndex));
+    //       return false;
+    //     }
+  }
 
   // --- همگام‌سازی دوطرفه (تزریق دکمه ظریف ↗ PDF کنار تیتر اسلایدها) ---
 
@@ -1596,7 +2369,7 @@
     btn.title = `پرش به اسلاید ${initialInfo.slideNum} در نمایشگر PDF`;
     btn.setAttribute(
       "aria-label",
-      `پرش به اسلاید ${initialInfo.slideNum} در نمایشگر PDF`
+      `پرش به اسلاید ${initialInfo.slideNum} در نمایشگر PDF`,
     );
 
     // Prevent stealing text selection when clicking the badge
@@ -1624,7 +2397,10 @@
         });
 
         if (res?.ok) {
-          showToast(`↗ پرش به اسلاید ${freshInfo.slideNum} در نمایشگر PDF`, true);
+          showToast(
+            `↗ پرش به اسلاید ${freshInfo.slideNum} در نمایشگر PDF`,
+            true,
+          );
         } else {
           showToast("نمایشگر PDF متصلی برای این تب پیدا نشد", false);
         }
@@ -1664,13 +2440,12 @@
     const leafMatches = matched.filter(
       (entry) =>
         !matched.some(
-          (other) => other.el !== entry.el && entry.el.contains(other.el)
-        )
+          (other) => other.el !== entry.el && entry.el.contains(other.el),
+        ),
     );
 
     for (const entry of leafMatches) {
-      const targetHeading =
-        entry.el.closest(BLOCK_TARGET_SELECTOR) || entry.el;
+      const targetHeading = entry.el.closest(BLOCK_TARGET_SELECTOR) || entry.el;
       if (badgedHeadings.has(targetHeading)) continue;
 
       const blockInfo = extractHeadingSlideInfo(targetHeading) || entry.info;
@@ -1695,9 +2470,9 @@
     if (!node || node.nodeType !== 1) return false;
     return Boolean(
       node.id === "ai-slide-sync-toast" ||
-        node.id === "ai-slide-sync-styles" ||
-        node.dataset?.aiSlideSyncUi === "1" ||
-        node.classList?.contains(JUMP_BTN_CLASS)
+      node.id === "ai-slide-sync-styles" ||
+      node.dataset?.aiSlideSyncUi === "1" ||
+      node.classList?.contains(JUMP_BTN_CLASS),
     );
   }
 
@@ -1794,7 +2569,11 @@
 
       const insertedOk = getInputText(input).trim().length > 0;
       if (!insertedOk) {
-        return { ok: false, fallbackNeeded: true, reason: "text_insert_failed" };
+        return {
+          ok: false,
+          fallbackNeeded: true,
+          reason: "text_insert_failed",
+        };
       }
 
       if (payload.autoSend) {
@@ -1807,7 +2586,10 @@
         return { ok: true, inserted: true, autoSent: false };
       }
 
-      showToast("متن اسلاید درج شد و ارسال نشد؛ تا ارسال یا پاک‌کردن پیش‌نویس، Auto-continue منتظر می‌ماند.", true);
+      showToast(
+        "متن اسلاید درج شد و ارسال نشد؛ تا ارسال یا پاک‌کردن پیش‌نویس، Auto-continue منتظر می‌ماند.",
+        true,
+      );
       return { ok: true, inserted: true, autoSent: false };
     }
 
@@ -1848,7 +2630,7 @@
     // Attempt 2: File input fallback inside composer/document
     if (!attached) {
       const fileInputs = Array.from(
-        (composerRoot || document).querySelectorAll('input[type="file"]')
+        (composerRoot || document).querySelectorAll('input[type="file"]'),
       );
       const targetFileInput =
         fileInputs.find((el) => /image|\*/i.test(el.accept || "")) ||
@@ -1893,7 +2675,10 @@
       return { ok: true, inserted: true, autoSent: false };
     }
 
-    showToast("تصویر اسلاید درج شد و ارسال نشد؛ تا ارسال یا پاک‌کردن پیش‌نویس، Auto-continue منتظر می‌ماند.", true);
+    showToast(
+      "تصویر اسلاید درج شد و ارسال نشد؛ تا ارسال یا پاک‌کردن پیش‌نویس، Auto-continue منتظر می‌ماند.",
+      true,
+    );
     return { ok: true, inserted: true, autoSent: false };
   }
 
@@ -1915,29 +2700,34 @@
 
     if (msg.type === "SYNC_TO_PAGE") {
       const parsed = V.validatePageChangedMessage(msg);
+
       if (!parsed.ok) {
-        sendResponse({ ok: false, reason: parsed.reason });
+        sendResponse({
+          ok: false,
+          reason: parsed.reason,
+        });
         return false;
       }
 
       ensureConversationFresh();
 
       const payload = parsed.data;
+
       if (payload.userInitiated) {
         AC.recordManualPageTurn(policyState, payload.filePage);
       }
 
-      latestSyncMsg = payload;
-      if (payload.fileKey) {
-        latestSyncByFileKey.set(payload.fileKey, payload);
-        while (latestSyncByFileKey.size > 20) {
-          const oldestKey = latestSyncByFileKey.keys().next().value;
-          latestSyncByFileKey.delete(oldestKey);
-        }
-      }
+      // ابتدا نتایج را فقط یک بار پیدا می‌کنیم.
       const syncResult = performSync(payload, "", 0);
+
+      // عناصر DOM و اطلاعات هر نتیجه برای انتخاب‌های بعدی ذخیره می‌شوند.
+      storeSyncSnapshot(payload, syncResult);
+
       scheduleHeadingAnnotation();
-      maybeAutoContinue(payload, syncResult.el, syncResult.targetNum).catch(() => {});
+
+      maybeAutoContinue(payload, syncResult.el, syncResult.targetNum).catch(
+        () => {},
+      );
 
       sendResponse({
         ok: true,
@@ -1948,32 +2738,15 @@
         matchIndex: syncResult.matchIndex,
         platform: getPlatform(),
       });
+
       return false;
     }
 
     if (msg.type === "SELECT_SYNC_MATCH") {
-      const matchSource = msg.fileKey
-        ? latestSyncByFileKey.get(msg.fileKey)
-        : latestSyncMsg;
-      if (
-        !matchSource ||
-        !Number.isSafeInteger(msg.matchIndex) ||
-        msg.matchIndex < 0 ||
-        msg.matchIndex > 1000 ||
-        (msg.fileKey && matchSource.fileKey && msg.fileKey !== matchSource.fileKey)
-      ) {
-        sendResponse({ ok: false, reason: "invalid_or_stale_match_selection" });
-        return false;
-      }
-      const selected = performSync(matchSource, "", msg.matchIndex);
-      sendResponse({
-        ok: Boolean(selected.el),
-        found: Boolean(selected.el),
-        label: selected.label,
-        targetNum: selected.targetNum,
-        matchCount: selected.matchCount,
-        matchIndex: selected.matchIndex,
-      });
+      // انتخاب نتیجه از cache؛ بدون اجرای مجدد resolveMatch.
+      const result = selectCachedMatch(msg.fileKey || null, msg.matchIndex);
+
+      sendResponse(result);
       return false;
     }
 
@@ -1995,7 +2768,7 @@
             ok: false,
             fallbackNeeded: true,
             reason: "insert_error",
-          })
+          }),
         );
       return true;
     }

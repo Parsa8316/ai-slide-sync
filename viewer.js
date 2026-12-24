@@ -6,7 +6,8 @@ const TB = globalThis.AISlideSyncTabBinding;
 const S = globalThis.AISlideSyncPdfSearch;
 const SA = globalThis.AISlideSyncSlideActions;
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL("lib/pdf.worker.mjs");
+pdfjsLib.GlobalWorkerOptions.workerSrc =
+  chrome.runtime.getURL("lib/pdf.worker.mjs");
 
 const MAX_CANVAS_PIXELS = 16_777_216; // 4096 x 4096 (~64MB RGBA cap)
 const MAX_STORED_FILES = 150;
@@ -91,9 +92,15 @@ const settingsPopover = document.getElementById("settingsPopover");
 const sendMenuBtn = document.getElementById("sendMenuBtn");
 const sendMenuPopover = document.getElementById("sendMenuPopover");
 const sendMenuMain = document.getElementById("sendMenuMain");
-const defaultSlidePromptButtons = document.getElementById("defaultSlidePromptButtons");
-const personalSlidePromptSection = document.getElementById("personalSlidePromptSection");
-const personalSlidePromptButtons = document.getElementById("personalSlidePromptButtons");
+const defaultSlidePromptButtons = document.getElementById(
+  "defaultSlidePromptButtons",
+);
+const personalSlidePromptSection = document.getElementById(
+  "personalSlidePromptSection",
+);
+const personalSlidePromptButtons = document.getElementById(
+  "personalSlidePromptButtons",
+);
 const manageSlidePromptsBtn = document.getElementById("manageSlidePromptsBtn");
 const promptManagerPanel = document.getElementById("promptManagerPanel");
 const promptManagerItems = document.getElementById("promptManagerItems");
@@ -103,7 +110,9 @@ const promptEditorError = document.getElementById("promptEditorError");
 const promptNewBtn = document.getElementById("promptNewBtn");
 const promptSaveBtn = document.getElementById("promptSaveBtn");
 const promptDeleteBtn = document.getElementById("promptDeleteBtn");
-const promptResetDefaultsBtn = document.getElementById("promptResetDefaultsBtn");
+const promptResetDefaultsBtn = document.getElementById(
+  "promptResetDefaultsBtn",
+);
 const promptManagerCloseBtn = document.getElementById("promptManagerCloseBtn");
 const sendSlideImageBtn = document.getElementById("sendSlideImageBtn");
 const copyStarterFaBtn = document.getElementById("copyStarterFaBtn");
@@ -130,10 +139,12 @@ function showViewerToast(message, tone = "ok", durationMs = 2800) {
   }, durationMs);
 }
 
-
 function updateMatchNavigator(matchCount = 0, matchIndex = 0) {
-  const count = Number.isSafeInteger(matchCount) && matchCount > 1 ? matchCount : 0;
-  const index = count ? Math.min(Math.max(Number(matchIndex) || 0, 0), count - 1) : 0;
+  const count =
+    Number.isSafeInteger(matchCount) && matchCount > 1 ? matchCount : 0;
+  const index = count
+    ? Math.min(Math.max(Number(matchIndex) || 0, 0), count - 1)
+    : 0;
   matchNavigator.hidden = count < 2;
   matchCountLabel.textContent = count ? `${index + 1} / ${count}` : "۱ / ۱";
   matchPrevBtn.disabled = count < 2;
@@ -154,13 +165,22 @@ async function changeMatchedOccurrence(delta) {
       fileKey: currentStorageKey,
     });
     if (!response?.ok) {
-      showViewerToast("جابجایی به نتیجه دیگر ممکن نشد؛ صفحه را دوباره همگام کنید.", "warn");
+      showViewerToast(
+        response?.stale
+          ? "نتیجه قبلی در چت تغییر کرده؛ لطفاً دوباره همگام‌سازی کنید."
+          : "جابجایی به نتیجه دیگر ممکن نشد؛ صفحه را دوباره همگام کنید.",
+        "warn",
+      );
       return;
     }
 
     const result = response.result || {};
-    const nextCount = Number.isSafeInteger(result.matchCount) ? result.matchCount : count;
-    const resolvedIndex = Number.isSafeInteger(result.matchIndex) ? result.matchIndex : nextIndex;
+    const nextCount = Number.isSafeInteger(result.matchCount)
+      ? result.matchCount
+      : count;
+    const resolvedIndex = Number.isSafeInteger(result.matchIndex)
+      ? result.matchIndex
+      : nextIndex;
     lastMatchOutcome = {
       ...lastMatchOutcome,
       targetTabId: response.targetTabId ?? currentResolvedTargetId,
@@ -170,7 +190,10 @@ async function changeMatchedOccurrence(delta) {
     };
     updateMatchNavigator(nextCount, resolvedIndex);
   } catch {
-    showViewerToast("ارتباط با تب هوش مصنوعی برای جابجایی نتیجه برقرار نشد.", "warn");
+    showViewerToast(
+      "ارتباط با تب هوش مصنوعی برای جابجایی نتیجه برقرار نشد.",
+      "warn",
+    );
   }
 }
 
@@ -269,7 +292,10 @@ function applyTabsSnapshot(snapshot) {
   renderTargetTabOptions();
 
   if (!syncToggle.checked) {
-    setSyncStatus("disconnected", "همگام‌سازی خاموش است (از منوی تنظیمات فعال کنید)");
+    setSyncStatus(
+      "disconnected",
+      "همگام‌سازی خاموش است (از منوی تنظیمات فعال کنید)",
+    );
     return;
   }
 
@@ -280,7 +306,7 @@ function applyTabsSnapshot(snapshot) {
     lastMatchOutcome = null;
     setSyncStatus(
       "disconnected",
-      "تب هوش مصنوعی انتخاب‌شده بسته شد. یک تب دیگر یا حالت «خودکار» را انتخاب کنید."
+      "تب هوش مصنوعی انتخاب‌شده بسته شد. یک تب دیگر یا حالت «خودکار» را انتخاب کنید.",
     );
     return;
   }
@@ -299,14 +325,20 @@ function applyTabsSnapshot(snapshot) {
   const targetLabel = targetSummary ? targetSummary.label : "تب هوش مصنوعی";
 
   if (snapshot.autoContinueRunning) {
-    setSyncStatus("auto_continue", `${targetLabel} • در حال اجرای Auto-continue`);
+    setSyncStatus(
+      "auto_continue",
+      `${targetLabel} • در حال اجرای Auto-continue`,
+    );
     return;
   }
 
-  if (lastMatchOutcome && lastMatchOutcome.targetTabId === currentResolvedTargetId) {
+  if (
+    lastMatchOutcome &&
+    lastMatchOutcome.targetTabId === currentResolvedTargetId
+  ) {
     setSyncStatus(
       lastMatchOutcome.found ? "connected_found" : "connected_not_found",
-      `${targetLabel}${lastMatchOutcome.label ? ` • ${lastMatchOutcome.label}` : ""}`
+      `${targetLabel}${lastMatchOutcome.label ? ` • ${lastMatchOutcome.label}` : ""}`,
     );
   } else if (pdfDoc) {
     setSyncStatus("connected_found", `متصل به ${targetLabel}`);
@@ -399,7 +431,11 @@ async function ensurePrintedPageMapped(targetPrintedNum) {
       if (!pageSpansCache.has(p)) {
         pageSpansCache.set(p, extractSpanDescriptors(tc));
       }
-      const printedNum = extractPrintedSlideNumberFromContent(tc, baseViewport, p);
+      const printedNum = extractPrintedSlideNumberFromContent(
+        tc,
+        baseViewport,
+        p,
+      );
       recordPrintedMapping(p, printedNum);
       if (printedNum === targetPrintedNum) {
         return;
@@ -470,15 +506,19 @@ async function handleJumpFromAi(msg) {
   const targetLabel = targetSummary ? targetSummary.label : "چت هوش مصنوعی";
   setSyncStatus(
     "connected_found",
-    `${targetLabel} • پرش از چت به صفحه ${resolved.filePage}`
+    `${targetLabel} • پرش از چت به صفحه ${resolved.filePage}`,
   );
   showViewerToast(
     `↗ پرش از چت به صفحه ${resolved.filePage}${resolved.clamped ? " (محدود به بازه فایل)" : ""}`,
     "info",
-    2200
+    2200,
   );
 
-  return { ok: true, filePage: resolved.filePage, matchedBy: resolved.matchedBy };
+  return {
+    ok: true,
+    filePage: resolved.filePage,
+    matchedBy: resolved.matchedBy,
+  };
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -508,7 +548,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const slideNote = msg.maxSlide ? ` (تا اسلاید ${msg.maxSlide})` : "";
       setSyncStatus(
         "auto_continue",
-        `${targetLabel} • در حال ارسال «${savedContinuePrompt}»${slideNote}`
+        `${targetLabel} • در حال ارسال «${savedContinuePrompt}»${slideNote}`,
       );
     } else if (msg.phase === "idle") {
       if (typeof msg.found === "boolean") {
@@ -517,15 +557,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           targetTabId: msg.aiTabId,
           found: msg.found,
           label: msg.label || "",
-          matchCount: Number.isSafeInteger(msg.matchCount) ? msg.matchCount : (lastMatchOutcome?.matchCount || 0),
-          matchIndex: Number.isSafeInteger(msg.matchIndex) ? msg.matchIndex : (lastMatchOutcome?.matchIndex || 0),
-          filePage: Number.isSafeInteger(msg.filePage) ? msg.filePage : lastMatchOutcome?.filePage,
-          fileKey: typeof msg.fileKey === "string" ? msg.fileKey : lastMatchOutcome?.fileKey,
+          matchCount: Number.isSafeInteger(msg.matchCount)
+            ? msg.matchCount
+            : lastMatchOutcome?.matchCount || 0,
+          matchIndex: Number.isSafeInteger(msg.matchIndex)
+            ? msg.matchIndex
+            : lastMatchOutcome?.matchIndex || 0,
+          filePage: Number.isSafeInteger(msg.filePage)
+            ? msg.filePage
+            : lastMatchOutcome?.filePage,
+          fileKey:
+            typeof msg.fileKey === "string"
+              ? msg.fileKey
+              : lastMatchOutcome?.fileKey,
         };
-        updateMatchNavigator(lastMatchOutcome.matchCount, lastMatchOutcome.matchIndex);
+        updateMatchNavigator(
+          lastMatchOutcome.matchCount,
+          lastMatchOutcome.matchIndex,
+        );
         setSyncStatus(
           msg.found ? "connected_found" : "connected_not_found",
-          `${targetLabel}${msg.label ? ` • ${msg.label}` : ""}`
+          `${targetLabel}${msg.label ? ` • ${msg.label}` : ""}`,
         );
       } else {
         refreshAiTabsState();
@@ -546,28 +598,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // --- Popovers (Settings & Quick-Send) ---
 
-function setPopoverOpen(open) {
-  if (open) setSendMenuOpen(false);
-  settingsPopover.hidden = !open;
-  settingsBtn.setAttribute("aria-expanded", String(open));
-  settingsBtn.classList.toggle("active", open);
-}
-
-function setSendMenuOpen(open) {
-  if (open) setPopoverOpen(false);
-  if (!open) closePromptManager();
-  sendMenuPopover.hidden = !open;
-  sendMenuBtn.setAttribute("aria-expanded", String(open));
-  sendMenuBtn.classList.toggle("active", open);
-  updateSendModeHint();
-}
+// function setSettingsPopoverOpen(open) {
+//   if (open) setSendMenuOpen(false);
+//   settingsPopover.hidden = !open;
+//   settingsBtn.setAttribute("aria-expanded", String(open));
+//   settingsBtn.classList.toggle("active", open);
+// }
 
 function updateSendModeHint() {
   sendModeHint.textContent = quickSendAutoToggle.checked
     ? "حالت درج: درج + ارسال خودکار در چت"
     : "حالت درج: فقط درج در کادر چت (بدون ارسال خودکار)";
 }
-
 
 function createSlidePromptButton(prompt) {
   const button = document.createElement("button");
@@ -583,10 +625,10 @@ function renderSlidePromptButtons() {
   const builtIns = slidePrompts.filter((item) => item.builtIn);
   const personal = slidePrompts.filter((item) => !item.builtIn);
   defaultSlidePromptButtons.replaceChildren(
-    ...builtIns.map(createSlidePromptButton)
+    ...builtIns.map(createSlidePromptButton),
   );
   personalSlidePromptButtons.replaceChildren(
-    ...personal.map(createSlidePromptButton)
+    ...personal.map(createSlidePromptButton),
   );
   personalSlidePromptSection.hidden = personal.length === 0;
 }
@@ -608,43 +650,6 @@ function renderPromptManagerItems() {
   promptManagerItems.replaceChildren(fragment);
 }
 
-function clearPromptEditor() {
-  editingSlidePromptId = null;
-  promptEditorName.value = "";
-  promptEditorText.value = "";
-  promptEditorError.textContent = "";
-  promptSaveBtn.textContent = "افزودن پرامپت";
-  promptDeleteBtn.hidden = true;
-}
-
-function loadPromptIntoEditor(prompt) {
-  editingSlidePromptId = prompt.id;
-  promptEditorName.value = prompt.label;
-  promptEditorText.value = prompt.prompt;
-  promptEditorError.textContent = "";
-  promptSaveBtn.textContent = "ذخیره تغییرات";
-  promptDeleteBtn.hidden = Boolean(prompt.builtIn);
-}
-
-function openPromptManager() {
-  sendMenuMain.hidden = true;
-  promptManagerPanel.hidden = false;
-  renderPromptManagerItems();
-  clearPromptEditor();
-}
-
-function closePromptManager() {
-  promptManagerPanel.hidden = true;
-  sendMenuMain.hidden = false;
-}
-
-async function persistSlidePrompts() {
-  slidePrompts = SA.normalizeSlidePrompts(slidePrompts);
-  await chrome.storage.local.set({ [SLIDE_PROMPTS_STORAGE_KEY]: slidePrompts });
-  renderSlidePromptButtons();
-  renderPromptManagerItems();
-}
-
 manageSlidePromptsBtn.addEventListener("click", () => openPromptManager());
 promptManagerCloseBtn.addEventListener("click", closePromptManager);
 promptNewBtn.addEventListener("click", () => clearPromptEditor());
@@ -652,14 +657,16 @@ promptNewBtn.addEventListener("click", () => clearPromptEditor());
 promptManagerItems.addEventListener("click", (event) => {
   const editButton = event.target.closest("[data-edit-slide-prompt]");
   if (!editButton) return;
-  const prompt = slidePrompts.find((item) => item.id === editButton.dataset.editSlidePrompt);
+  const prompt = slidePrompts.find(
+    (item) => item.id === editButton.dataset.editSlidePrompt,
+  );
   if (prompt) loadPromptIntoEditor(prompt);
 });
 
 promptSaveBtn.addEventListener("click", async () => {
   const validation = SA.validateSlidePromptDefinition(
     promptEditorName.value,
-    promptEditorText.value
+    promptEditorText.value,
   );
   if (!validation.ok) {
     const messages = {
@@ -668,7 +675,8 @@ promptSaveBtn.addEventListener("click", async () => {
       label_too_long: "عنوان حداکثر ۶۰ کاراکتر است.",
       prompt_too_long: "متن پرامپت حداکثر ۶۰۰۰ کاراکتر است.",
     };
-    promptEditorError.textContent = messages[validation.reason] || "اطلاعات پرامپت معتبر نیست.";
+    promptEditorError.textContent =
+      messages[validation.reason] || "اطلاعات پرامپت معتبر نیست.";
     return;
   }
 
@@ -684,7 +692,8 @@ promptSaveBtn.addEventListener("click", async () => {
   } else {
     const personalCount = slidePrompts.filter((item) => !item.builtIn).length;
     if (personalCount >= SA.MAX_CUSTOM_SLIDE_PROMPTS) {
-      promptEditorError.textContent = "حداکثر ۵۰ پرامپت شخصی می‌توانید ذخیره کنید.";
+      promptEditorError.textContent =
+        "حداکثر ۵۰ پرامپت شخصی می‌توانید ذخیره کنید.";
       return;
     }
     const id = `custom-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`}`;
@@ -710,9 +719,13 @@ promptSaveBtn.addEventListener("click", async () => {
 
 promptDeleteBtn.addEventListener("click", async () => {
   if (!editingSlidePromptId) return;
-  const selected = slidePrompts.find((item) => item.id === editingSlidePromptId);
+  const selected = slidePrompts.find(
+    (item) => item.id === editingSlidePromptId,
+  );
   if (!selected || selected.builtIn) return;
-  slidePrompts = slidePrompts.filter((item) => item.id !== editingSlidePromptId);
+  slidePrompts = slidePrompts.filter(
+    (item) => item.id !== editingSlidePromptId,
+  );
   try {
     await persistSlidePrompts();
     clearPromptEditor();
@@ -728,7 +741,11 @@ promptResetDefaultsBtn.addEventListener("click", async () => {
   try {
     await persistSlidePrompts();
     clearPromptEditor();
-    showViewerToast("پرامپت‌های آماده به پیش‌فرض بازگشتند؛ پرامپت‌های شخصی حفظ شدند.", "ok", 3600);
+    showViewerToast(
+      "پرامپت‌های آماده به پیش‌فرض بازگشتند؛ پرامپت‌های شخصی حفظ شدند.",
+      "ok",
+      3600,
+    );
   } catch {
     showViewerToast("بازگردانی پرامپت‌های پیش‌فرض ناموفق بود.", "warn");
   }
@@ -743,7 +760,7 @@ sendMenuPopover.addEventListener("click", (event) => {
 
 settingsBtn.addEventListener("click", (e) => {
   e.stopPropagation();
-  setPopoverOpen(settingsPopover.hidden);
+  setSettingsPopoverOpen(settingsPopover.hidden);
 });
 
 sendMenuBtn.addEventListener("click", (e) => {
@@ -757,7 +774,7 @@ document.addEventListener("click", (e) => {
     !settingsPopover.contains(e.target) &&
     e.target !== settingsBtn
   ) {
-    setPopoverOpen(false);
+    setSettingsPopoverOpen(false);
   }
   if (
     !sendMenuPopover.hidden &&
@@ -777,7 +794,9 @@ function applyContinuePromptChange({ commit = false } = {}) {
     continuePromptInput.classList.remove("invalid-input");
     continuePromptHint.textContent = "";
     continuePromptHint.classList.remove("error");
-    chrome.storage.local.set({ continuePrompt: savedContinuePrompt }).catch(() => {});
+    chrome.storage.local
+      .set({ continuePrompt: savedContinuePrompt })
+      .catch(() => {});
     return true;
   }
 
@@ -791,7 +810,9 @@ function applyContinuePromptChange({ commit = false } = {}) {
       continuePromptInput.classList.remove("invalid-input");
       continuePromptHint.textContent = "";
       continuePromptHint.classList.remove("error");
-      chrome.storage.local.set({ continuePrompt: savedContinuePrompt }).catch(() => {});
+      chrome.storage.local
+        .set({ continuePrompt: savedContinuePrompt })
+        .catch(() => {});
     }
   } else if (res.reason === "too_long") {
     continuePromptInput.classList.add("invalid-input");
@@ -878,7 +899,7 @@ async function handleSendSlideTextPrompt(promptId) {
     showViewerToast(
       "متنی روی این صفحه یافت نشد (ممکن است اسلاید تصویری باشد؛ از «ارسال تصویر اسلاید» استفاده کنید)",
       "warn",
-      3600
+      3600,
     );
     return;
   }
@@ -899,7 +920,7 @@ async function handleSendSlideTextPrompt(promptId) {
           ? `پرامپت «${prompt.label}» به ${targetLabel} ارسال شد`
           : `پرامپت «${prompt.label}» در کادر ${targetLabel} درج شد`,
         "ok",
-        3200
+        3200,
       );
       return;
     }
@@ -909,7 +930,7 @@ async function handleSendSlideTextPrompt(promptId) {
 
   await copyTextFallback(
     formatted.text,
-    "متن پرامپت کپی شد — در کادر چت Ctrl+V بزنید"
+    "متن پرامپت کپی شد — در کادر چت Ctrl+V بزنید",
   );
 }
 
@@ -947,7 +968,10 @@ async function renderCurrentSlideImagePayload() {
   }
 
   if (dataUrl.length > 3_500_000) {
-    const downScale = Math.min(1, 1150 / Math.max(offscreen.width, offscreen.height));
+    const downScale = Math.min(
+      1,
+      1150 / Math.max(offscreen.width, offscreen.height),
+    );
     const small = document.createElement("canvas");
     small.width = Math.max(1, Math.floor(offscreen.width * downScale));
     small.height = Math.max(1, Math.floor(offscreen.height * downScale));
@@ -961,11 +985,17 @@ async function renderCurrentSlideImagePayload() {
 }
 
 async function copyImageBlobToClipboard(pngBlob) {
-  if (!pngBlob || !navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
+  if (
+    !pngBlob ||
+    !navigator.clipboard?.write ||
+    typeof ClipboardItem === "undefined"
+  ) {
     return false;
   }
   try {
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+    await navigator.clipboard.write([
+      new ClipboardItem({ "image/png": pngBlob }),
+    ]);
     return true;
   } catch {
     return false;
@@ -1005,7 +1035,7 @@ async function handleSendSlideImage() {
         resp.autoSent
           ? `تصویر اسلاید به ${targetLabel} ارسال شد`
           : `تصویر اسلاید در کادر ${targetLabel} درج شد`,
-        "ok"
+        "ok",
       );
       return;
     }
@@ -1015,12 +1045,16 @@ async function handleSendSlideImage() {
 
   const copied = await copyImageBlobToClipboard(payload.pngBlob);
   if (copied) {
-    showViewerToast("تصویر اسلاید کپی شد — در کادر چت Ctrl+V بزنید", "info", 3800);
+    showViewerToast(
+      "تصویر اسلاید کپی شد — در کادر چت Ctrl+V بزنید",
+      "info",
+      3800,
+    );
   } else {
     showViewerToast(
       "درج تصویر در چت و کپی در کلیپ‌بورد ممکن نشد",
       "warn",
-      3200
+      3200,
     );
   }
 }
@@ -1033,7 +1067,7 @@ copyStarterFaBtn.addEventListener("click", async () => {
   setSendMenuOpen(false);
   await copyTextFallback(
     SA.getStarterPrompt("fa"),
-    "پرامپت شروع استاندارد (فارسی) کپی شد"
+    "پرامپت شروع استاندارد (فارسی) کپی شد",
   );
 });
 
@@ -1041,7 +1075,7 @@ copyStarterEnBtn.addEventListener("click", async () => {
   setSendMenuOpen(false);
   await copyTextFallback(
     SA.getStarterPrompt("en"),
-    "پرامپت شروع استاندارد (English) کپی شد"
+    "پرامپت شروع استاندارد (English) کپی شد",
   );
 });
 
@@ -1074,7 +1108,11 @@ async function saveState() {
   if (!currentStorageKey) return;
   const key = currentStorageKey;
   const parsedOffset = Number.parseInt(offsetInput.value, 10);
-  const safeOffset = V.isSafeIntInRange(parsedOffset, V.MIN_OFFSET, V.MAX_OFFSET)
+  const safeOffset = V.isSafeIntInRange(
+    parsedOffset,
+    V.MIN_OFFSET,
+    V.MAX_OFFSET,
+  )
     ? parsedOffset
     : 0;
   const mode = V.ALLOWED_SYNC_MODES.has(syncModeEl.value)
@@ -1128,19 +1166,29 @@ async function loadSavedFileState(v3Key, legacyKey) {
 function getScrollOffsetValue() {
   const parsed = Number.parseInt(scrollOffsetInput.value, 10);
   if (!Number.isSafeInteger(parsed)) return 0;
-  return Math.min(Math.max(parsed, V.MIN_SCROLL_OFFSET_PX), V.MAX_SCROLL_OFFSET_PX);
+  return Math.min(
+    Math.max(parsed, V.MIN_SCROLL_OFFSET_PX),
+    V.MAX_SCROLL_OFFSET_PX,
+  );
 }
 
 // --- Sync Notification to Background ---
 
-function notifyAI(filePage, printedPage, { userInitiated = true, force = false } = {}) {
+function notifyAI(
+  filePage,
+  printedPage,
+  { userInitiated = true, force = false } = {},
+) {
   // Belt-and-suspenders anti-loop guard after a Chat -> PDF jump
   if (!force && Date.now() < suppressSyncUntil) {
     return;
   }
 
   if (!syncToggle.checked) {
-    setSyncStatus("disconnected", "همگام‌سازی خاموش است (از منوی تنظیمات فعال کنید)");
+    setSyncStatus(
+      "disconnected",
+      "همگام‌سازی خاموش است (از منوی تنظیمات فعال کنید)",
+    );
     return;
   }
 
@@ -1152,7 +1200,11 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
     updateMatchNavigator(0, 0);
   }
   const parsedOffset = Number.parseInt(offsetInput.value, 10);
-  const safeOffset = V.isSafeIntInRange(parsedOffset, V.MIN_OFFSET, V.MAX_OFFSET)
+  const safeOffset = V.isSafeIntInRange(
+    parsedOffset,
+    V.MIN_OFFSET,
+    V.MAX_OFFSET,
+  )
     ? parsedOffset
     : 0;
   const mode = V.ALLOWED_SYNC_MODES.has(syncModeEl.value)
@@ -1183,7 +1235,7 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
         if (resp?.reason === "pinned_tab_closed") {
           setSyncStatus(
             "disconnected",
-            "تب انتخاب‌شده بسته شد. تب جدیدی انتخاب کنید یا به «خودکار» برگردید."
+            "تب انتخاب‌شده بسته شد. تب جدیدی انتخاب کنید یا به «خودکار» برگردید.",
           );
           refreshAiTabsState();
         } else if (resp?.reason === "no_ai_tab") {
@@ -1192,7 +1244,7 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
           const targetLabel = resp?.targetSummary?.label || "تب هوش مصنوعی";
           setSyncStatus(
             "disconnected",
-            `عدم پاسخ از ${targetLabel} — لطفاً تب چت را Refresh کنید`
+            `عدم پاسخ از ${targetLabel} — لطفاً تب چت را Refresh کنید`,
           );
         }
         return;
@@ -1222,7 +1274,7 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
         updateMatchNavigator(0, 0);
         setSyncStatus(
           "connected_found",
-          `${targetLabel} • فایل PDF شناسایی شد؛ تیتر این اسلاید هنوز در پاسخ وجود ندارد`
+          `${targetLabel} • فایل PDF شناسایی شد؛ تیتر این اسلاید هنوز در پاسخ وجود ندارد`,
         );
         return;
       }
@@ -1230,7 +1282,9 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
       if (resp.syncResult && typeof resp.syncResult.found === "boolean") {
         const matchCount = Number.isSafeInteger(resp.syncResult.matchCount)
           ? resp.syncResult.matchCount
-          : (resp.syncResult.found ? 1 : 0);
+          : resp.syncResult.found
+            ? 1
+            : 0;
         const matchIndex = Number.isSafeInteger(resp.syncResult.matchIndex)
           ? resp.syncResult.matchIndex
           : 0;
@@ -1244,10 +1298,11 @@ function notifyAI(filePage, printedPage, { userInitiated = true, force = false }
           fileKey: currentStorageKey,
         };
         updateMatchNavigator(matchCount, matchIndex);
-        const duplicateNote = matchCount > 1 ? ` • ${matchCount} مورد پیدا شد` : "";
+        const duplicateNote =
+          matchCount > 1 ? ` • ${matchCount} مورد پیدا شد` : "";
         setSyncStatus(
           resp.syncResult.found ? "connected_found" : "connected_not_found",
-          `${targetLabel}${resp.syncResult.label ? ` • ${resp.syncResult.label}` : ""}${duplicateNote}`
+          `${targetLabel}${resp.syncResult.label ? ` • ${resp.syncResult.label}` : ""}${duplicateNote}`,
         );
       }
     } catch {
@@ -1269,11 +1324,19 @@ function extractSpanDescriptors(textContent) {
   return spans;
 }
 
-function extractPrintedSlideNumberFromContent(textContent, baseViewport, pageNum) {
+function extractPrintedSlideNumberFromContent(
+  textContent,
+  baseViewport,
+  pageNum,
+) {
   try {
     const mappedItems = [];
     for (const item of textContent.items) {
-      if (!item || typeof item.str !== "string" || !Array.isArray(item.transform)) {
+      if (
+        !item ||
+        typeof item.str !== "string" ||
+        !Array.isArray(item.transform)
+      ) {
         continue;
       }
       const str = item.str.trim();
@@ -1281,7 +1344,7 @@ function extractPrintedSlideNumberFromContent(textContent, baseViewport, pageNum
 
       const [vx, vy] = baseViewport.convertToViewportPoint(
         item.transform[4],
-        item.transform[5]
+        item.transform[5],
       );
       mappedItems.push({ str, vx, vy });
     }
@@ -1290,7 +1353,7 @@ function extractPrintedSlideNumberFromContent(textContent, baseViewport, pageNum
       mappedItems,
       baseViewport.width,
       baseViewport.height,
-      pageNum
+      pageNum,
     );
   } catch {
     return null;
@@ -1316,7 +1379,9 @@ function applySearchHighlightsToCurrentPage({ scrollToActive = false } = {}) {
   if (!pageMatches || pageMatches.length === 0) return;
 
   const activeGlobal =
-    activeGlobalMatchIndex >= 0 ? globalSearchMatches[activeGlobalMatchIndex] : null;
+    activeGlobalMatchIndex >= 0
+      ? globalSearchMatches[activeGlobalMatchIndex]
+      : null;
   const activeIdxOnPage =
     activeGlobal && activeGlobal.pageNum === currentPage
       ? activeGlobal.matchIndexOnPage
@@ -1340,7 +1405,9 @@ function applySearchHighlightsToCurrentPage({ scrollToActive = false } = {}) {
       const start = Math.max(cursor, Math.min(seg.start, origText.length));
       const end = Math.max(start, Math.min(seg.end, origText.length));
       if (start > cursor) {
-        fragment.appendChild(document.createTextNode(origText.slice(cursor, start)));
+        fragment.appendChild(
+          document.createTextNode(origText.slice(cursor, start)),
+        );
       }
       if (end > start) {
         const mark = document.createElement("mark");
@@ -1451,7 +1518,7 @@ function stepSearch(delta) {
   const nextIdx = S.stepMatchIndex(
     activeGlobalMatchIndex,
     globalSearchMatches.length,
-    delta
+    delta,
   );
   if (nextIdx >= 0) {
     navigateToGlobalMatch(nextIdx);
@@ -1630,7 +1697,12 @@ async function closeCurrentDocument() {
 
 async function renderPage(
   num,
-  { notify = true, updateMeta = notify, userInitiated = true, force = false } = {}
+  {
+    notify = true,
+    updateMeta = notify,
+    userInitiated = true,
+    force = false,
+  } = {},
 ) {
   if (!pdfDoc) return;
 
@@ -1661,7 +1733,8 @@ async function renderPage(
   let outputScale = Math.max(window.devicePixelRatio || 1, 2);
 
   // Cap canvas pixel area so extreme zoom on HiDPI displays never crashes/blanks the tab
-  const rawPixels = viewport.width * outputScale * viewport.height * outputScale;
+  const rawPixels =
+    viewport.width * outputScale * viewport.height * outputScale;
   if (rawPixels > MAX_CANVAS_PIXELS) {
     const reduction = Math.sqrt(MAX_CANVAS_PIXELS / rawPixels);
     outputScale = Math.max(0.5, outputScale * reduction);
@@ -1714,7 +1787,9 @@ async function renderPage(
       : null;
     recordPrintedMapping(num, printedPage);
     lastPrintedPage = printedPage;
-    printedBadge.textContent = printedPage ? `Slide: ${printedPage}` : "Slide: -";
+    printedBadge.textContent = printedPage
+      ? `Slide: ${printedPage}`
+      : "Slide: -";
 
     saveState();
     if (notify) {
@@ -1742,7 +1817,10 @@ async function renderPage(
   try {
     await Promise.all([renderTask.promise, textLayerPromise]);
   } catch (err) {
-    if (err?.name !== "RenderingCancelledException" && err?.name !== "AbortException") {
+    if (
+      err?.name !== "RenderingCancelledException" &&
+      err?.name !== "AbortException"
+    ) {
       console.error("[AI Slide Sync] PDF render error:", err);
     }
   } finally {
@@ -1853,7 +1931,11 @@ async function openPdfData(buffer, name, size, hashPage = null) {
     ) {
       startPage = saved.lastPage;
     }
-    offsetInput.value = V.isSafeIntInRange(saved.offset, V.MIN_OFFSET, V.MAX_OFFSET)
+    offsetInput.value = V.isSafeIntInRange(
+      saved.offset,
+      V.MIN_OFFSET,
+      V.MAX_OFFSET,
+    )
       ? saved.offset
       : 0;
     syncModeEl.value = V.ALLOWED_SYNC_MODES.has(saved.mode)
@@ -1879,7 +1961,10 @@ function formatPdfError(name, err) {
   if (err?.name === "PasswordException") {
     return `فایل «${name}» دارای رمز عبور است و فعلاً پشتیبانی نمی‌شود.`;
   }
-  if (err?.code === "INVALID_PDF_HEADER" || err?.name === "InvalidPDFException") {
+  if (
+    err?.code === "INVALID_PDF_HEADER" ||
+    err?.name === "InvalidPDFException"
+  ) {
     return `فایل «${name}» یک سند PDF معتبر نیست.`;
   }
   return `باز کردن «${name}» ممکن نشد.`;
@@ -1925,7 +2010,7 @@ async function loadPdfFromUrl(rawUrl) {
   if (!parsed.ok) {
     showLoadError(
       "آدرس فایل نامعتبر است. فقط فایل‌های محلی با پسوند PDF (file:///) مجاز هستند.",
-      false
+      false,
     );
     return;
   }
@@ -1994,14 +2079,21 @@ offsetInput.addEventListener("change", () => {
     offsetInput.value = 0;
   }
   saveState();
-  if (pdfDoc) notifyAI(currentPage, lastPrintedPage, { userInitiated: true, force: true });
+  if (pdfDoc)
+    notifyAI(currentPage, lastPrintedPage, {
+      userInitiated: true,
+      force: true,
+    });
 });
 
 syncModeEl.addEventListener("change", () => {
   saveState();
-  if (pdfDoc) notifyAI(currentPage, lastPrintedPage, { userInitiated: true, force: true });
+  if (pdfDoc)
+    notifyAI(currentPage, lastPrintedPage, {
+      userInitiated: true,
+      force: true,
+    });
 });
-
 
 scrollOffsetInput.addEventListener("change", () => {
   const value = Number.parseInt(scrollOffsetInput.value, 10);
@@ -2010,15 +2102,25 @@ scrollOffsetInput.addEventListener("change", () => {
     : 0;
   scrollOffsetInput.value = String(safeValue);
   chrome.storage.local.set({ syncScrollOffsetPx: safeValue }).catch(() => {});
-  if (pdfDoc) notifyAI(currentPage, lastPrintedPage, { userInitiated: false, force: true });
+  if (pdfDoc)
+    notifyAI(currentPage, lastPrintedPage, {
+      userInitiated: false,
+      force: true,
+    });
 });
 
 syncToggle.addEventListener("change", () => {
   chrome.storage.local.set({ syncEnabled: syncToggle.checked }).catch(() => {});
   if (!syncToggle.checked) {
-    setSyncStatus("disconnected", "همگام‌سازی خاموش است (از منوی تنظیمات فعال کنید)");
+    setSyncStatus(
+      "disconnected",
+      "همگام‌سازی خاموش است (از منوی تنظیمات فعال کنید)",
+    );
   } else if (pdfDoc) {
-    notifyAI(currentPage, lastPrintedPage, { userInitiated: true, force: true });
+    notifyAI(currentPage, lastPrintedPage, {
+      userInitiated: true,
+      force: true,
+    });
   } else {
     refreshAiTabsState();
   }
@@ -2055,7 +2157,7 @@ window.addEventListener("resize", () => {
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f") {
     e.preventDefault();
-    setPopoverOpen(false);
+    setSettingsPopoverOpen(false);
     setSendMenuOpen(false);
     openSearchBar();
     return;
@@ -2063,7 +2165,7 @@ document.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     if (!settingsPopover.hidden) {
-      setPopoverOpen(false);
+      setSettingsPopoverOpen(false);
       return;
     }
     if (!sendMenuPopover.hidden) {
@@ -2093,7 +2195,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === "PageDown") {
     e.preventDefault();
     goToPage(currentPage + 1, { userInitiated: true });
-  } else if (e.key === "ArrowLeft" || e.key === "ArrowUp" || e.key === "PageUp") {
+  } else if (
+    e.key === "ArrowLeft" ||
+    e.key === "ArrowUp" ||
+    e.key === "PageUp"
+  ) {
     e.preventDefault();
     goToPage(currentPage - 1, { userInitiated: true });
   }
@@ -2108,7 +2214,8 @@ container.addEventListener(
     if (Math.abs(e.deltaY) < 4) return;
 
     const atBottom =
-      container.scrollTop + container.clientHeight >= container.scrollHeight - 2;
+      container.scrollTop + container.clientHeight >=
+      container.scrollHeight - 2;
     const atTop = container.scrollTop <= 2;
 
     if (e.deltaY > 0 && atBottom && currentPage < pdfDoc.numPages) {
@@ -2129,11 +2236,13 @@ container.addEventListener(
       }, 250);
     }
   },
-  { passive: false }
+  { passive: false },
 );
 
 autoOpenToggle.addEventListener("change", () => {
-  chrome.storage.local.set({ autoOpen: autoOpenToggle.checked }).catch(() => {});
+  chrome.storage.local
+    .set({ autoOpen: autoOpenToggle.checked })
+    .catch(() => {});
 });
 
 autoContinueToggle.addEventListener("change", () => {
@@ -2142,12 +2251,11 @@ autoContinueToggle.addEventListener("change", () => {
     .catch(() => {});
   // Send both ON and OFF transitions so the content script can cancel retries.
   if (pdfDoc) {
-    notifyAI(currentPage, lastPrintedPage, { userInitiated: false, force: true });
+    notifyAI(currentPage, lastPrintedPage, {
+      userInitiated: false,
+      force: true,
+    });
   }
-});
-
-window.addEventListener("pagehide", () => {
-  closeCurrentDocument().catch(() => {});
 });
 
 // Hydrate preferences & AI tab state before opening initial PDF
@@ -2167,7 +2275,10 @@ async function init() {
     syncToggle.checked = prefs.syncEnabled !== false;
     quickSendAutoToggle.checked = prefs.quickSendAutoSend === true;
     const savedScrollOffset = Number.isSafeInteger(prefs.syncScrollOffsetPx)
-      ? Math.min(Math.max(prefs.syncScrollOffsetPx, V.MIN_SCROLL_OFFSET_PX), V.MAX_SCROLL_OFFSET_PX)
+      ? Math.min(
+          Math.max(prefs.syncScrollOffsetPx, V.MIN_SCROLL_OFFSET_PX),
+          V.MAX_SCROLL_OFFSET_PX,
+        )
       : 0;
     scrollOffsetInput.value = String(savedScrollOffset);
     savedContinuePrompt = SA.resolveContinuePrompt(prefs.continuePrompt);
@@ -2176,7 +2287,9 @@ async function init() {
     renderSlidePromptButtons();
     updateMatchNavigator(0, 0);
     updateSendModeHint();
-    chrome.storage.local.set({ [SLIDE_PROMPTS_STORAGE_KEY]: slidePrompts }).catch(() => {});
+    chrome.storage.local
+      .set({ [SLIDE_PROMPTS_STORAGE_KEY]: slidePrompts })
+      .catch(() => {});
   } catch {
     // Keep HTML defaults on storage error
   }
@@ -2188,5 +2301,222 @@ async function init() {
     await loadPdfFromUrl(initialFile);
   }
 }
+
+const SEND_MENU_MAX_WIDTH = 320;
+const SEND_MENU_MAX_HEIGHT = 680;
+const SEND_MENU_VIEWPORT_MARGIN = 8;
+const SEND_MENU_ANCHOR_GAP = 8;
+let sendMenuListenersAttached = false;
+
+function computeSendMenuLayout({
+  anchorRect,
+  viewportWidth,
+  viewportHeight,
+  contentHeight = 0,
+  maxWidth = SEND_MENU_MAX_WIDTH,
+  maxHeight = SEND_MENU_MAX_HEIGHT,
+  margin = SEND_MENU_VIEWPORT_MARGIN,
+  gap = SEND_MENU_ANCHOR_GAP,
+}) {
+  const safeVw = Math.max(0, Number.isFinite(viewportWidth) ? viewportWidth : 0);
+  const safeVh = Math.max(0, Number.isFinite(viewportHeight) ? viewportHeight : 0);
+  const usableWidth = Math.max(0, safeVw - margin * 2);
+  const usableHeight = Math.max(0, safeVh - margin * 2);
+
+  const width = Math.floor(Math.min(maxWidth, usableWidth));
+  const maxAllowedHeight = Math.floor(Math.min(maxHeight, usableHeight));
+  const desiredHeight =
+    Number.isFinite(contentHeight) && contentHeight > 0
+      ? Math.min(Math.ceil(contentHeight), maxAllowedHeight)
+      : maxAllowedHeight;
+
+  // Prefer right-aligning with #sendMenuBtn (matches fullscreen layout),
+  // then clamp strictly inside [margin, viewportWidth - margin - width].
+  const preferredLeft = anchorRect.right - width;
+  const maxLeft = Math.max(margin, Math.floor(safeVw - margin - width));
+  const left = Math.min(Math.max(Math.round(preferredLeft), margin), maxLeft);
+
+  const spaceBelow = safeVh - anchorRect.bottom - gap - margin;
+  const spaceAbove = anchorRect.top - gap - margin;
+
+  let placement = "below";
+  let appliedMaxHeight = maxAllowedHeight;
+  let top = margin;
+
+  if (spaceBelow >= desiredHeight) {
+    placement = "below";
+    appliedMaxHeight = Math.floor(Math.min(maxAllowedHeight, Math.max(0, spaceBelow)));
+    top = anchorRect.bottom + gap;
+  } else if (spaceAbove >= desiredHeight) {
+    placement = "above";
+    appliedMaxHeight = Math.floor(Math.min(maxAllowedHeight, Math.max(0, spaceAbove)));
+    top = anchorRect.top - gap - desiredHeight;
+  } else if (spaceAbove > spaceBelow && spaceAbove > 0) {
+    placement = "above";
+    appliedMaxHeight = Math.floor(Math.min(maxAllowedHeight, spaceAbove));
+    const renderedHeight = Math.min(desiredHeight, appliedMaxHeight);
+    top = anchorRect.top - gap - renderedHeight;
+  } else if (spaceBelow > 0) {
+    placement = "below";
+    appliedMaxHeight = Math.floor(Math.min(maxAllowedHeight, spaceBelow));
+    top = anchorRect.bottom + gap;
+  } else {
+    // Neither side has positive room; stay inside viewport with internal scroll.
+    placement = "clamped";
+    appliedMaxHeight = maxAllowedHeight;
+    top = margin;
+  }
+
+  const effectiveHeight = Math.min(desiredHeight, appliedMaxHeight);
+  const maxTop = Math.max(margin, Math.floor(safeVh - margin - effectiveHeight));
+  top = Math.min(Math.max(Math.round(top), margin), maxTop);
+
+  return {
+    left,
+    top,
+    width,
+    maxHeight: Math.max(0, appliedMaxHeight),
+    placement,
+  };
+}
+
+function positionSendMenuPopover() {
+  if (!sendMenuPopover || sendMenuPopover.hidden || !sendMenuBtn) return;
+
+  const viewportWidth =
+    window.innerWidth || document.documentElement?.clientWidth || 0;
+  const viewportHeight =
+    window.innerHeight || document.documentElement?.clientHeight || 0;
+  const anchorRect = sendMenuBtn.getBoundingClientRect();
+
+  const usableWidth = Math.max(0, viewportWidth - SEND_MENU_VIEWPORT_MARGIN * 2);
+  const measureWidth = Math.floor(Math.min(SEND_MENU_MAX_WIDTH, usableWidth));
+
+  // Measure natural content height at the final constrained width so line wraps match.
+  sendMenuPopover.style.width = `${measureWidth}px`;
+  sendMenuPopover.style.maxHeight = "none";
+  const contentHeight = sendMenuPopover.scrollHeight || 0;
+
+  const layout = computeSendMenuLayout({
+    anchorRect,
+    viewportWidth,
+    viewportHeight,
+    contentHeight,
+  });
+
+  sendMenuPopover.style.width = `${layout.width}px`;
+  sendMenuPopover.style.maxHeight = `${layout.maxHeight}px`;
+  sendMenuPopover.style.left = `${layout.left}px`;
+  sendMenuPopover.style.top = `${layout.top}px`;
+  sendMenuPopover.dataset.placement = layout.placement;
+}
+
+function handleSendMenuViewportChange(event) {
+  if (sendMenuPopover.hidden) {
+    detachSendMenuRepositionListeners();
+    return;
+  }
+  if (
+    event &&
+    event.type === "scroll" &&
+    event.target &&
+    (event.target === sendMenuPopover || sendMenuPopover.contains?.(event.target))
+  ) {
+    return;
+  }
+  positionSendMenuPopover();
+}
+
+function attachSendMenuRepositionListeners() {
+  if (sendMenuListenersAttached) return;
+  window.addEventListener("resize", handleSendMenuViewportChange);
+  window.addEventListener("scroll", handleSendMenuViewportChange, true);
+  sendMenuListenersAttached = true;
+}
+
+function detachSendMenuRepositionListeners() {
+  if (!sendMenuListenersAttached) return;
+  window.removeEventListener("resize", handleSendMenuViewportChange);
+  window.removeEventListener("scroll", handleSendMenuViewportChange, true);
+  sendMenuListenersAttached = false;
+}
+
+function setSettingsPopoverOpen(open) {
+  if (open) setSendMenuOpen(false);
+  settingsPopover.hidden = !open;
+  settingsBtn.setAttribute("aria-expanded", String(open));
+  settingsBtn.classList.toggle("active", open);
+}
+
+function setSendMenuOpen(open) {
+  if (open) {
+    setSettingsPopoverOpen(false);
+    sendMenuPopover.hidden = false;
+    sendMenuBtn.setAttribute("aria-expanded", "true");
+    sendMenuBtn.classList.add("active");
+    updateSendModeHint();
+    positionSendMenuPopover();
+    attachSendMenuRepositionListeners();
+    return;
+  }
+  detachSendMenuRepositionListeners();
+  closePromptManager({ reposition: false });
+  sendMenuPopover.hidden = true;
+  sendMenuBtn.setAttribute("aria-expanded", "false");
+  sendMenuBtn.classList.remove("active");
+  updateSendModeHint();
+}
+
+function clearPromptEditor() {
+  editingSlidePromptId = null;
+  promptEditorName.value = "";
+  promptEditorText.value = "";
+  promptEditorError.textContent = "";
+  promptSaveBtn.textContent = "افزودن پرامپت";
+  promptDeleteBtn.hidden = true;
+  if (!sendMenuPopover.hidden) positionSendMenuPopover();
+}
+
+function loadPromptIntoEditor(prompt) {
+  editingSlidePromptId = prompt.id;
+  promptEditorName.value = prompt.label;
+  promptEditorText.value = prompt.prompt;
+  promptEditorError.textContent = "";
+  promptSaveBtn.textContent = "ذخیره تغییرات";
+  promptDeleteBtn.hidden = Boolean(prompt.builtIn);
+  if (!sendMenuPopover.hidden) positionSendMenuPopover();
+}
+
+function openPromptManager() {
+  sendMenuMain.hidden = true;
+  promptManagerPanel.hidden = false;
+  renderPromptManagerItems();
+  clearPromptEditor();
+}
+
+function closePromptManager({ reposition = true } = {}) {
+  promptManagerPanel.hidden = true;
+  sendMenuMain.hidden = false;
+  if (reposition && !sendMenuPopover.hidden) {
+    positionSendMenuPopover();
+  }
+}
+
+async function persistSlidePrompts() {
+  slidePrompts = SA.normalizeSlidePrompts(slidePrompts);
+  await chrome.storage.local.set({ [SLIDE_PROMPTS_STORAGE_KEY]: slidePrompts });
+  renderSlidePromptButtons();
+  renderPromptManagerItems();
+  if (!sendMenuPopover.hidden) positionSendMenuPopover();
+}
+
+// در listener دکمه بازگشت از مدیریت پرامپت:
+// promptManagerCloseBtn.addEventListener("click", () => closePromptManager());
+
+// در pagehide:
+window.addEventListener("pagehide", () => {
+  detachSendMenuRepositionListeners();
+  closeCurrentDocument().catch(() => {});
+});
 
 init();
