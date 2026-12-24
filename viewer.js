@@ -19,6 +19,7 @@ let currentLoadingTask = null;
 let loadGeneration = 0;
 let renderSeq = 0;
 let currentPage = 1;
+let syncBasePage = 1;
 let currentScale = 1.25;
 let fitWidthMode = true;
 let activeRenderTask = null;
@@ -1214,6 +1215,10 @@ function notifyAI(
   clearTimeout(syncTimer);
   syncTimer = setTimeout(async () => {
     try {
+      const safeSyncBasePage =
+        pdfDoc && Number.isSafeInteger(syncBasePage) && syncBasePage >= 1
+          ? Math.min(syncBasePage, pdfDoc.numPages)
+          : 1;
       const resp = await chrome.runtime.sendMessage({
         type: "PDF_PAGE_CHANGED",
         filePage,
@@ -1224,6 +1229,7 @@ function notifyAI(
         mode,
         offset: safeOffset,
         scrollOffsetPx: getScrollOffsetValue(),
+        syncBasePage: safeSyncBasePage,
         userInitiated,
         force,
         fileKey: currentStorageKey,
@@ -1492,6 +1498,19 @@ function closeSearchBar() {
   resetSearchState({ clearInput: true });
 }
 
+function goToPage(num, { userInitiated = true, force = false } = {}) {
+  if (!pdfDoc) return;
+  if (userInitiated) {
+    suppressSyncUntil = 0;
+  }
+  const clamped = Math.min(Math.max(1, Math.trunc(num)), pdfDoc.numPages);
+  if (userInitiated && clamped === 1) {
+    syncBasePage = 1;
+  }
+  currentPage = clamped;
+  renderPage(clamped, { notify: true, updateMeta: true, userInitiated, force });
+}
+
 function navigateToGlobalMatch(index) {
   if (globalSearchMatches.length === 0) return;
   activeGlobalMatchIndex = index;
@@ -1665,6 +1684,7 @@ async function closeCurrentDocument() {
   pageIndexCache.clear();
   printedToFileMap.clear();
   fileToPrintedMap.clear();
+  syncBasePage = 1;
 
   await cancelActiveRender();
   cancelActiveTextLayer();
@@ -1838,16 +1858,6 @@ async function renderPage(
   }
 }
 
-function goToPage(num, { userInitiated = true, force = false } = {}) {
-  if (!pdfDoc) return;
-  if (userInitiated) {
-    suppressSyncUntil = 0;
-  }
-  const clamped = Math.min(Math.max(1, Math.trunc(num)), pdfDoc.numPages);
-  currentPage = clamped;
-  renderPage(clamped, { notify: true, updateMeta: true, userInitiated, force });
-}
-
 function showLoadError(message, showFileAccessHint = false) {
   pageWrapper.style.display = "none";
   dropHint.style.display = "block";
@@ -1950,6 +1960,7 @@ async function openPdfData(buffer, name, size, hashPage = null) {
     startPage = hashPage;
   }
 
+  syncBasePage = startPage;
   goToPage(startPage, { userInitiated: false, force: true });
 
   if (!searchBar.hidden && searchInput.value.trim()) {
@@ -2318,8 +2329,14 @@ function computeSendMenuLayout({
   margin = SEND_MENU_VIEWPORT_MARGIN,
   gap = SEND_MENU_ANCHOR_GAP,
 }) {
-  const safeVw = Math.max(0, Number.isFinite(viewportWidth) ? viewportWidth : 0);
-  const safeVh = Math.max(0, Number.isFinite(viewportHeight) ? viewportHeight : 0);
+  const safeVw = Math.max(
+    0,
+    Number.isFinite(viewportWidth) ? viewportWidth : 0,
+  );
+  const safeVh = Math.max(
+    0,
+    Number.isFinite(viewportHeight) ? viewportHeight : 0,
+  );
   const usableWidth = Math.max(0, safeVw - margin * 2);
   const usableHeight = Math.max(0, safeVh - margin * 2);
 
@@ -2345,11 +2362,15 @@ function computeSendMenuLayout({
 
   if (spaceBelow >= desiredHeight) {
     placement = "below";
-    appliedMaxHeight = Math.floor(Math.min(maxAllowedHeight, Math.max(0, spaceBelow)));
+    appliedMaxHeight = Math.floor(
+      Math.min(maxAllowedHeight, Math.max(0, spaceBelow)),
+    );
     top = anchorRect.bottom + gap;
   } else if (spaceAbove >= desiredHeight) {
     placement = "above";
-    appliedMaxHeight = Math.floor(Math.min(maxAllowedHeight, Math.max(0, spaceAbove)));
+    appliedMaxHeight = Math.floor(
+      Math.min(maxAllowedHeight, Math.max(0, spaceAbove)),
+    );
     top = anchorRect.top - gap - desiredHeight;
   } else if (spaceAbove > spaceBelow && spaceAbove > 0) {
     placement = "above";
@@ -2368,7 +2389,10 @@ function computeSendMenuLayout({
   }
 
   const effectiveHeight = Math.min(desiredHeight, appliedMaxHeight);
-  const maxTop = Math.max(margin, Math.floor(safeVh - margin - effectiveHeight));
+  const maxTop = Math.max(
+    margin,
+    Math.floor(safeVh - margin - effectiveHeight),
+  );
   top = Math.min(Math.max(Math.round(top), margin), maxTop);
 
   return {
@@ -2389,7 +2413,10 @@ function positionSendMenuPopover() {
     window.innerHeight || document.documentElement?.clientHeight || 0;
   const anchorRect = sendMenuBtn.getBoundingClientRect();
 
-  const usableWidth = Math.max(0, viewportWidth - SEND_MENU_VIEWPORT_MARGIN * 2);
+  const usableWidth = Math.max(
+    0,
+    viewportWidth - SEND_MENU_VIEWPORT_MARGIN * 2,
+  );
   const measureWidth = Math.floor(Math.min(SEND_MENU_MAX_WIDTH, usableWidth));
 
   // Measure natural content height at the final constrained width so line wraps match.
@@ -2420,7 +2447,8 @@ function handleSendMenuViewportChange(event) {
     event &&
     event.type === "scroll" &&
     event.target &&
-    (event.target === sendMenuPopover || sendMenuPopover.contains?.(event.target))
+    (event.target === sendMenuPopover ||
+      sendMenuPopover.contains?.(event.target))
   ) {
     return;
   }

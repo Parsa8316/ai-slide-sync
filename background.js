@@ -3,7 +3,7 @@ importScripts(
   "src/shared/validation.js",
   "src/shared/tab-binding.js",
   "src/shared/slide-actions.js",
-  "src/shared/ai-tab-ranking.js"
+  "src/shared/ai-tab-ranking.js",
 );
 
 const V = globalThis.AISlideSyncValidation;
@@ -41,7 +41,8 @@ async function readSessionState() {
           ? stored.lastActiveAiTabId
           : null,
       lastDeliveredByTab:
-        stored.lastDeliveredByTab && typeof stored.lastDeliveredByTab === "object"
+        stored.lastDeliveredByTab &&
+        typeof stored.lastDeliveredByTab === "object"
           ? { ...stored.lastDeliveredByTab }
           : {},
       bindingsByViewerTab:
@@ -142,7 +143,7 @@ chrome.webNavigation.onBeforeNavigate.addListener(
       // Tab closed or navigated away before update completed
     }
   },
-  { url: [{ schemes: ["file"] }] }
+  { url: [{ schemes: ["file"] }] },
 );
 
 chrome.action.onClicked.addListener((tab) => {
@@ -206,7 +207,7 @@ function buildViewerSnapshot(viewerTabId, aiTabs, session) {
   const resolvedTargetId = resolved.ok ? resolved.target.id : null;
   const autoContinueRunning = Boolean(
     resolvedTargetId !== null &&
-      session.autoContinueActiveByAiTab[String(resolvedTargetId)]?.active
+    session.autoContinueActiveByAiTab[String(resolvedTargetId)]?.active,
   );
 
   return {
@@ -299,7 +300,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       broadcastViewerTabsState({
         closedTabId: tabId,
         affectedPinnedViewers: affectedPinnedViewers || [],
-      })
+      }),
     )
     .catch(() => {});
 });
@@ -374,6 +375,7 @@ async function probeAllAiTabs(aiTabs, payload) {
     totalPages: payload.totalPages,
     mode: payload.mode,
     offset: payload.offset,
+    syncBasePage: payload.syncBasePage,
     fileKey: payload.fileKey,
     fileName: payload.fileName,
   };
@@ -390,7 +392,7 @@ async function probeAllAiTabs(aiTabs, payload) {
         // A tab may still be loading or may not have the current content script.
         return { tab, probe: null };
       }
-    })
+    }),
   );
 }
 
@@ -416,7 +418,7 @@ async function handlePdfPageChanged(rawMsg, sender) {
   const binding = TB.normalizeBinding(
     viewerTabId !== null
       ? session.bindingsByViewerTab[String(viewerTabId)]
-      : null
+      : null,
   );
 
   let target = null;
@@ -442,7 +444,7 @@ async function handlePdfPageChanged(rawMsg, sender) {
       ) {
         await updateSessionState((state) => {
           const b = TB.normalizeBinding(
-            state.bindingsByViewerTab[String(viewerTabId)]
+            state.bindingsByViewerTab[String(viewerTabId)],
           );
           b.disconnected = true;
           b.disconnectedReason = "pinned_tab_closed";
@@ -494,9 +496,10 @@ async function handlePdfPageChanged(rawMsg, sender) {
         };
       }
       target = resolved.target;
-      selectionReason = boundTabForThisPdf === target.id
-        ? "previous_viewer_binding_for_same_pdf"
-        : "recent_active_fallback";
+      selectionReason =
+        boundTabForThisPdf === target.id
+          ? "previous_viewer_binding_for_same_pdf"
+          : "recent_active_fallback";
     }
   }
 
@@ -507,7 +510,7 @@ async function handlePdfPageChanged(rawMsg, sender) {
   const signature = V.buildSyncSignature(payload);
   const prevSig = session.lastDeliveredByTab[String(target.id)];
   const autoContinueRunning = Boolean(
-    session.autoContinueActiveByAiTab[String(target.id)]?.active
+    session.autoContinueActiveByAiTab[String(target.id)]?.active,
   );
 
   if (!payload.force && !payload.userInitiated && prevSig === signature) {
@@ -533,6 +536,7 @@ async function handlePdfPageChanged(rawMsg, sender) {
     mode: payload.mode,
     offset: payload.offset,
     scrollOffsetPx: payload.scrollOffsetPx,
+    syncBasePage: payload.syncBasePage,
     userInitiated: payload.userInitiated,
     fileKey: payload.fileKey,
     fileName: payload.fileName,
@@ -544,7 +548,7 @@ async function handlePdfPageChanged(rawMsg, sender) {
       state.lastDeliveredByTab[String(target.id)] = signature;
       if (viewerTabId !== null) {
         const nextBinding = TB.normalizeBinding(
-          state.bindingsByViewerTab[String(viewerTabId)]
+          state.bindingsByViewerTab[String(viewerTabId)],
         );
         nextBinding.lastResolvedAiTabId = target.id;
         nextBinding.lastResolvedFileKey = payload.fileKey || null;
@@ -573,7 +577,6 @@ async function handlePdfPageChanged(rawMsg, sender) {
     };
   }
 }
-
 
 async function handleAutoContinueStatus(rawMsg, sender) {
   if (!sender || sender.id !== chrome.runtime.id) {
@@ -638,7 +641,7 @@ async function handleAiJumpToSlide(rawMsg, sender) {
   const targetViewerIds = [];
   for (const vTab of openViewers) {
     const binding = TB.normalizeBinding(
-      session.bindingsByViewerTab[String(vTab.id)]
+      session.bindingsByViewerTab[String(vTab.id)],
     );
 
     if (binding.mode === "pinned") {
@@ -705,18 +708,26 @@ async function handleSelectSyncMatch(rawMsg, sender) {
     return { ok: false, reason: "invalid_match_selection" };
   }
 
-  const viewerTabId = typeof sender?.tab?.id === "number" ? sender.tab.id : null;
-  if (viewerTabId === null) return { ok: false, reason: "missing_viewer_tab_id" };
+  const viewerTabId =
+    typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+  if (viewerTabId === null)
+    return { ok: false, reason: "missing_viewer_tab_id" };
 
   const [aiTabs, session] = await Promise.all([
     queryUniqueAiTabs(),
     readSessionState(),
   ]);
-  const binding = TB.normalizeBinding(session.bindingsByViewerTab[String(viewerTabId)]);
+  const binding = TB.normalizeBinding(
+    session.bindingsByViewerTab[String(viewerTabId)],
+  );
   let target = null;
 
   if (binding.mode === "pinned") {
-    const pinned = TB.resolveTargetForViewer({ binding, aiTabs, lastActiveAiTabId: session.lastActiveAiTabId });
+    const pinned = TB.resolveTargetForViewer({
+      binding,
+      aiTabs,
+      lastActiveAiTabId: session.lastActiveAiTabId,
+    });
     if (!pinned.ok || !pinned.target) {
       return { ok: false, reason: pinned.reason || "pinned_tab_closed" };
     }
@@ -724,14 +735,22 @@ async function handleSelectSyncMatch(rawMsg, sender) {
   } else {
     // Prefer the AI tab that was actually selected for this exact PDF, not the
     // most recently-focused AI tab (which may belong to another open PDF).
-    if (binding.lastResolvedFileKey === rawMsg.fileKey && binding.lastResolvedAiTabId !== null) {
-      target = aiTabs.find((tab) => tab.id === binding.lastResolvedAiTabId) || null;
+    if (
+      binding.lastResolvedFileKey === rawMsg.fileKey &&
+      binding.lastResolvedAiTabId !== null
+    ) {
+      target =
+        aiTabs.find((tab) => tab.id === binding.lastResolvedAiTabId) || null;
     }
     if (!target && Number.isSafeInteger(rawMsg.targetTabId)) {
       target = aiTabs.find((tab) => tab.id === rawMsg.targetTabId) || null;
     }
     if (!target) {
-      const resolved = TB.resolveTargetForViewer({ binding, aiTabs, lastActiveAiTabId: session.lastActiveAiTabId });
+      const resolved = TB.resolveTargetForViewer({
+        binding,
+        aiTabs,
+        lastActiveAiTabId: session.lastActiveAiTabId,
+      });
       if (resolved.ok) target = resolved.target;
     }
   }
@@ -780,7 +799,7 @@ async function handleSendSlideToChat(rawMsg, sender) {
   const binding = TB.normalizeBinding(
     viewerTabId !== null
       ? session.bindingsByViewerTab[String(viewerTabId)]
-      : null
+      : null,
   );
 
   const resolved = TB.resolveTargetForViewer({
@@ -804,7 +823,9 @@ async function handleSendSlideToChat(rawMsg, sender) {
       ...parsed.data,
     });
     return {
-      ...(res && typeof res === "object" ? res : { ok: false, fallbackNeeded: true }),
+      ...(res && typeof res === "object"
+        ? res
+        : { ok: false, fallbackNeeded: true }),
       targetTabId: target.id,
       targetSummary: TB.formatAiTabSummary(target),
     };
@@ -867,7 +888,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "SEND_SLIDE_TO_CHAT") {
     handleSendSlideToChat(msg, sender)
       .then((res) => sendResponse(res))
-      .catch(() => sendResponse({ ok: false, fallbackNeeded: true, reason: "internal_error" }));
+      .catch(() =>
+        sendResponse({
+          ok: false,
+          fallbackNeeded: true,
+          reason: "internal_error",
+        }),
+      );
     return true;
   }
 

@@ -344,3 +344,30 @@ test("validatePageChangedMessage rejects unsafe scrollOffsetPx values", () => {
   assert.equal(V.validatePageChangedMessage({ filePage: 1, scrollOffsetPx: "5" }).reason, "invalid_scroll_offset");
 });
 
+test("validatePageChangedMessage validates syncBasePage and buildSyncSignature reflects it", () => {
+  const defaulted = V.validatePageChangedMessage({ filePage: 5, totalPages: 21 });
+  assert.equal(defaulted.ok, true);
+  assert.equal(defaulted.data.syncBasePage, 1);
+
+  const valid = V.validatePageChangedMessage({
+    filePage: 20,
+    totalPages: 21,
+    syncBasePage: 19,
+  });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.data.syncBasePage, 19);
+
+  for (const bad of [0, -1, 1.5, "19", 22]) {
+    const res = V.validatePageChangedMessage({
+      filePage: 5,
+      totalPages: 21,
+      syncBasePage: bad,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "invalid_sync_base_page");
+  }
+
+  const sig1 = V.buildSyncSignature({ filePage: 19, totalPages: 21, syncBasePage: 1 });
+  const sig2 = V.buildSyncSignature({ filePage: 19, totalPages: 21, syncBasePage: 19 });
+  assert.notEqual(sig1, sig2);
+});

@@ -203,6 +203,7 @@
       latestSyncMsg = null;
       latestSyncSnapshot = null;
       syncCacheByFileKey.clear();
+      syncMappingByFileKey.clear();
       debugLog(
         "Conversation changed; reset Auto-continue policy and match caches.",
       );
@@ -369,6 +370,7 @@
       return {
         messageIndex: -1,
         messageTextSig: "",
+        messageEl: null,
       };
     }
 
@@ -378,15 +380,16 @@
       if (message && (message === el || message.contains(el))) {
         const normalizedText = M.normalizeText(getCleanTextContent(message));
 
-        const messageTextSig = [
-          normalizedText.slice(0, 120),
-          normalizedText.slice(-120),
-          normalizedText.length,
-        ].join("|");
-
         return {
           messageIndex: i,
-          messageTextSig,
+          messageTextSig: [
+            normalizedText.slice(0, 120),
+            normalizedText.slice(-120),
+            normalizedText.length,
+          ].join("|"),
+
+          // مرجع مستقیم پیام اصلی Gemini
+          messageEl: message,
         };
       }
     }
@@ -394,6 +397,7 @@
     return {
       messageIndex: -1,
       messageTextSig: "",
+      messageEl: null,
     };
   }
 
@@ -721,11 +725,13 @@
       return 0;
     });
 
-    const messageContainers = root === document ? roots : [];
+    const messageContainers = root === document ? roots : [root];
     for (const entry of results) {
       const scope = getMessageScopeInfo(entry.item, messageContainers);
+
       entry.messageIndex = scope.messageIndex;
       entry.messageTextSig = scope.messageTextSig;
+      entry.messageEl = scope.messageEl;
     }
 
     debugLog("Match search:", {
@@ -738,7 +744,13 @@
     return results;
   }
 
-  function buildResolvedMatch(matches, label, targetNum, requestedIndex = 0) {
+  function buildResolvedMatch(
+    matches,
+    label,
+    targetNum,
+    requestedIndex = 0,
+    meta = {},
+  ) {
     const ordinalByMessage = new Map();
 
     const entries = Array.isArray(matches)
@@ -771,11 +783,11 @@
               prefixKey: text.slice(0, 80),
               exact: entry.exact !== false,
               messageIndex,
-              messageTextSig:
-                typeof entry.messageTextSig === "string"
-                  ? entry.messageTextSig
-                  : "",
+              messageTextSig: entry.messageTextSig || "",
               messageMatchOrdinal,
+
+              // نگهداری مرجع والد اصلی
+              messageEl: entry.messageEl || null,
             };
           })
       : [];
@@ -798,6 +810,17 @@
       matchEntries: entries,
       matchCount: entries.length,
       matchIndex: safeIndex,
+      mappingMode: meta.mappingMode || "absolute",
+      syncBasePage:
+        Number.isSafeInteger(meta.syncBasePage) && meta.syncBasePage >= 1
+          ? meta.syncBasePage
+          : 1,
+      absoluteTargetNum:
+        meta.absoluteTargetNum === undefined
+          ? targetNum
+          : meta.absoluteTargetNum,
+      relativeTargetNum:
+        meta.relativeTargetNum === undefined ? null : meta.relativeTargetNum,
     };
   }
   function clampScrollOffsetPx(value) {
@@ -849,6 +872,57 @@
     return latestSyncSnapshot;
   }
 
+  function scrollToWithOffset(
+    el,
+    offsetPx = SCROLL_TOP_OFFSET + activeScrollOffsetPx,
+  ) {
+    if (!el || !el.isConnected) return;
+
+    const safeOffset = Math.max(
+      0,
+      Number.isFinite(offsetPx) ? offsetPx : SCROLL_TOP_OFFSET,
+    );
+    const prevScrollMarginTop = el.style.scrollMarginTop;
+    el.style.scrollMarginTop = `${safeOffset}px`;
+
+    const container = findScrollableAncestor(el);
+
+    const alignExact = (behavior) => {
+      if (!el.isConnected) return;
+      if (container && container.isConnected) {
+        const containerRect = container.getBoundingClientRect();
+        const elRect = el.getBoundingClientRect();
+        const delta = elRect.top - containerRect.top - safeOffset;
+        if (Math.abs(delta) > 2) {
+          container.scrollBy({ top: delta, behavior });
+        }
+      } else {
+        const elRect = el.getBoundingClientRect();
+        const delta = elRect.top - safeOffset;
+        if (Math.abs(delta) > 2) {
+          window.scrollBy({ top: delta, behavior });
+        }
+      }
+    };
+
+    // مرحله ۱: اسکرول بومی مرورگر که در کانتینرهای مجازی و از وسط صفحه خطای offset ندارد
+    try {
+      el.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+        inline: "nearest",
+      });
+    } catch {
+      alignExact("smooth");
+    }
+
+    // مرحله ۲: تصحیح نهایی پس از پایان انیمیشن (برای زمانی که محتوای بالایی در حین اسکرول تغییر ارتفاع می‌دهد)
+    setTimeout(() => {
+      alignExact("auto");
+      el.style.scrollMarginTop = prevScrollMarginTop;
+    }, 450);
+  }
+
   function focusMatchEntry(
     el,
     { label, matchCount, matchIndex, scrollOffsetPx, toastPrefix = "" },
@@ -898,163 +972,102 @@
   function recoverDisconnectedMatch(cachedEntry, snapshot, requestedIndex) {
     if (!cachedEntry || !snapshot?.payload) return null;
 
-    const cachedMatches = Array.isArray(snapshot.matches)
-      ? snapshot.matches
-      : [];
-
-    // عناصر متصل سایر نتایج نباید به‌جای نتیجه فعلی انتخاب شوند.
-    const otherConnectedEls = new Set(
-      cachedMatches
-        .filter(
-          (match, index) =>
-            index !== requestedIndex && match?.el && match.el.isConnected,
-        )
-        .map((match) => match.el),
+    const wantedText = M.normalizeText(cachedEntry.text || "");
+    const wantedPrefix = M.normalizeText(
+      cachedEntry.prefixKey || wantedText.slice(0, 80),
     );
 
-    // جست‌وجوی مجدد فقط برای بازیابی عنصر جداشده است.
+    const wantedOrdinal = cachedEntry.messageMatchOrdinal;
+
+    const isExact = (candidate) =>
+      M.normalizeText(candidate.text || "") === wantedText;
+
+    const isPrefix = (candidate) =>
+      M.normalizeText(candidate.text || "").startsWith(wantedPrefix);
+
+    const getUnique = (list) => (list.length === 1 ? list[0] : null);
+
+    // مرحله اول: جست‌وجو فقط در همان پیام قبلی
+    const originalMessage = cachedEntry.messageEl;
+
+    if (originalMessage?.isConnected) {
+      const localResolved = resolveMatch({
+        ...snapshot.payload,
+        root: originalMessage,
+        matchIndex: 0,
+      });
+
+      const localCandidates = Array.isArray(localResolved.matchEntries)
+        ? localResolved.matchEntries.filter(
+            (candidate) => candidate?.el?.isConnected,
+          )
+        : [];
+
+      // اولویت اول: متن دقیق + ترتیب قبلی داخل همان پیام
+      if (wantedOrdinal >= 0) {
+        const ordinalMatches = localCandidates.filter(
+          (candidate) =>
+            candidate.messageMatchOrdinal === wantedOrdinal &&
+            isExact(candidate),
+        );
+
+        const recovered = getUnique(ordinalMatches);
+        if (recovered) return recovered;
+      }
+
+      // اولویت دوم: متن دقیق، در صورت یکتا بودن در همان پیام
+      const exactMatches = localCandidates.filter(isExact);
+      const exactRecovered = getUnique(exactMatches);
+
+      if (exactRecovered) return exactRecovered;
+
+      // اولویت سوم: پیشوند دقیق و ترتیب قبلی
+      if (wantedOrdinal >= 0) {
+        const prefixMatches = localCandidates.filter(
+          (candidate) =>
+            candidate.messageMatchOrdinal === wantedOrdinal &&
+            isPrefix(candidate),
+        );
+
+        const prefixRecovered = getUnique(prefixMatches);
+        if (prefixRecovered) return prefixRecovered;
+      }
+
+      // اگر چند گزینه مبهم باقی ماند، حدس نمی‌زنیم.
+    }
+
+    // مرحله دوم: اگر والد پیام هم حذف شده بود، جست‌وجوی محدود در کل DOM
     const freshResolved = resolveMatch({
       ...snapshot.payload,
       matchIndex: 0,
     });
 
+    const otherConnectedEls = new Set(
+      (snapshot.matches || [])
+        .filter(
+          (match, index) => index !== requestedIndex && match?.el?.isConnected,
+        )
+        .map((match) => match.el),
+    );
+
     const candidates = Array.isArray(freshResolved.matchEntries)
       ? freshResolved.matchEntries.filter(
           (candidate) =>
-            candidate?.el &&
-            candidate.el.isConnected &&
-            !otherConnectedEls.has(candidate.el),
+            candidate?.el?.isConnected && !otherConnectedEls.has(candidate.el),
         )
       : [];
 
-    if (candidates.length === 0) return null;
+    const exactGlobalMatches = candidates.filter(isExact);
 
-    const wantedText = M.normalizeText(cachedEntry.text || "");
+    const exactGlobal = getUnique(exactGlobalMatches);
+    if (exactGlobal) return exactGlobal;
 
-    const wantedPrefix = M.normalizeText(
-      cachedEntry.prefixKey || wantedText.slice(0, 80),
-    );
+    const prefixGlobalMatches = candidates.filter(isPrefix);
 
-    const wantedMessageIndex = Number.isSafeInteger(cachedEntry.messageIndex)
-      ? cachedEntry.messageIndex
-      : -1;
+    const prefixGlobal = getUnique(prefixGlobalMatches);
+    if (prefixGlobal) return prefixGlobal;
 
-    const wantedMessageSignature = cachedEntry.messageTextSig || "";
-
-    const wantedOrdinal = Number.isSafeInteger(cachedEntry.messageMatchOrdinal)
-      ? cachedEntry.messageMatchOrdinal
-      : -1;
-
-    const exactText = (candidate) =>
-      Boolean(wantedText) &&
-      M.normalizeText(candidate.text || "") === wantedText;
-
-    const samePrefix = (candidate) =>
-      Boolean(wantedPrefix) &&
-      (candidate.prefixKey === wantedPrefix ||
-        M.normalizeText(candidate.text || "").startsWith(wantedPrefix));
-
-    const sameMessageIndex = (candidate) =>
-      wantedMessageIndex >= 0 && candidate.messageIndex === wantedMessageIndex;
-
-    const sameMessageSignature = (candidate) =>
-      Boolean(wantedMessageSignature) &&
-      candidate.messageTextSig === wantedMessageSignature;
-
-    const sameOrdinal = (candidate) =>
-      wantedOrdinal >= 0 && candidate.messageMatchOrdinal === wantedOrdinal;
-
-    // فقط زمانی نتیجه را می‌پذیریم که دقیقاً یک گزینه باقی مانده باشد.
-    const unique = (pool) => (pool.length === 1 ? pool[0] : null);
-
-    const attempts = [
-      // 1. تطبیق دقیق متن، پیام و ترتیب نتیجه
-      candidates.filter(
-        (candidate) =>
-          exactText(candidate) &&
-          sameMessageSignature(candidate) &&
-          sameMessageIndex(candidate) &&
-          sameOrdinal(candidate),
-      ),
-
-      // 2. متن و هویت پیام، بدون وابستگی به ترتیب
-      candidates.filter(
-        (candidate) =>
-          exactText(candidate) &&
-          sameMessageSignature(candidate) &&
-          sameMessageIndex(candidate),
-      ),
-
-      // 3. متن و هویت پیام، حتی اگر اندیس پیام تغییر کرده باشد
-      candidates.filter(
-        (candidate) =>
-          exactText(candidate) &&
-          sameMessageSignature(candidate) &&
-          sameOrdinal(candidate),
-      ),
-
-      candidates.filter(
-        (candidate) => exactText(candidate) && sameMessageSignature(candidate),
-      ),
-
-      // 4. تطبیق در همان پیام؛ تکرار متن در پیام‌های دیگر مهم نیست.
-      candidates.filter(
-        (candidate) =>
-          exactText(candidate) &&
-          sameMessageIndex(candidate) &&
-          sameOrdinal(candidate),
-      ),
-
-      candidates.filter(
-        (candidate) => exactText(candidate) && sameMessageIndex(candidate),
-      ),
-
-      // 5. فقط اگر متن در کل نتایج یکتا باشد.
-      candidates.filter(exactText),
-
-      // 6. بازیابی بر اساس پیشوند، با همان اولویت‌های هویتی
-      candidates.filter(
-        (candidate) =>
-          samePrefix(candidate) &&
-          sameMessageSignature(candidate) &&
-          sameMessageIndex(candidate) &&
-          sameOrdinal(candidate),
-      ),
-
-      candidates.filter(
-        (candidate) =>
-          samePrefix(candidate) &&
-          sameMessageSignature(candidate) &&
-          sameMessageIndex(candidate),
-      ),
-
-      candidates.filter(
-        (candidate) =>
-          samePrefix(candidate) &&
-          sameMessageIndex(candidate) &&
-          sameOrdinal(candidate),
-      ),
-
-      candidates.filter(
-        (candidate) => samePrefix(candidate) && sameMessageIndex(candidate),
-      ),
-
-      candidates.filter(
-        (candidate) => samePrefix(candidate) && sameMessageSignature(candidate),
-      ),
-
-      candidates.filter(samePrefix),
-    ];
-
-    for (const pool of attempts) {
-      const recovered = unique(pool);
-
-      if (recovered) {
-        return recovered;
-      }
-    }
-
-    // اگر تطبیق مطمئن نیست، هرگز یک عنوان تصادفی انتخاب نکن.
+    // عدم قطعیت = stale، نه انتخاب اشتباه
     return null;
   }
 
@@ -1156,31 +1169,56 @@
     printedPage,
     mode,
     offset,
+    syncBasePage = 1,
+    fileKey = null,
     matchIndex = 0,
+    root = document,
   }) {
     const safeOffset = Number.isSafeInteger(offset) ? offset : 0;
-    const rawTarget = filePage + safeOffset;
-    const targetNum = M.toSafeSlideNum(rawTarget);
+    const safeSyncBasePage = M.toSafeSlideNum(syncBasePage) ?? 1;
+    const rawAbsoluteTarget = filePage + safeOffset;
+    const absoluteTargetNum = M.toSafeSlideNum(rawAbsoluteTarget);
+    const rawRelativeTarget = filePage - safeSyncBasePage + 1 + safeOffset;
+    const relativeTargetNum =
+      safeSyncBasePage > 1 && filePage >= safeSyncBasePage
+        ? M.toSafeSlideNum(rawRelativeTarget)
+        : null;
     const offsetStr = safeOffset
       ? ` (${filePage}${safeOffset > 0 ? "+" : ""}${safeOffset})`
       : "";
+    const metaBase = {
+      syncBasePage: safeSyncBasePage,
+      absoluteTargetNum,
+      relativeTargetNum,
+    };
 
     if (mode === "in_file") {
-      if (targetNum === null) {
-        return buildResolvedMatch([], `شماره نامعتبر: ${rawTarget}`, null, 0);
+      if (absoluteTargetNum === null) {
+        return buildResolvedMatch(
+          [],
+          `شماره نامعتبر: ${rawAbsoluteTarget}`,
+          null,
+          0,
+          {
+            ...metaBase,
+            mappingMode: "absolute",
+            relativeTargetNum: null,
+          },
+        );
       }
       const matches = findAllMatches(
         (_sample, fullText) => ({
-          matched: M.matchInFileLabel(fullText, targetNum),
+          matched: M.matchInFileLabel(fullText, absoluteTargetNum),
           exact: true,
         }),
-        { checkPrefixOnly: false },
+        { checkPrefixOnly: false, root },
       );
       return buildResolvedMatch(
         matches,
-        `در فایل: ${targetNum}${offsetStr}`,
-        targetNum,
+        `در فایل: ${absoluteTargetNum}${offsetStr}`,
+        absoluteTargetNum,
         matchIndex,
+        { ...metaBase, mappingMode: "absolute", relativeTargetNum: null },
       );
     }
 
@@ -1192,6 +1230,7 @@
           `شماره چاپ‌شده روی صفحه ${filePage} پیدا نشد`,
           null,
           0,
+          { ...metaBase, mappingMode: "absolute", relativeTargetNum: null },
         );
       }
 
@@ -1200,13 +1239,13 @@
           matched: M.matchInFileLabel(fullText, safePrinted),
           exact: true,
         }),
-        { checkPrefixOnly: false },
+        { checkPrefixOnly: false, root },
       );
 
       if (matches.length === 0) {
         matches = findAllMatches(
           (sample) => M.matchSlidePrefix(sample, safePrinted),
-          { checkPrefixOnly: true },
+          { checkPrefixOnly: true, root },
         );
       }
 
@@ -1215,24 +1254,144 @@
         `شماره روی اسلاید: ${safePrinted}`,
         safePrinted,
         matchIndex,
+        { ...metaBase, mappingMode: "absolute", relativeTargetNum: null },
       );
     }
 
-    // Default: slide_prefix. The first DOM-order result is the default target.
-    if (targetNum === null) {
-      return buildResolvedMatch([], `شماره نامعتبر: ${rawTarget}`, null, 0);
+    // Default: slide_prefix
+    const findPrefixMatches = (target) =>
+      target === null
+        ? []
+        : findAllMatches((sample) => M.matchSlidePrefix(sample, target), {
+            checkPrefixOnly: true,
+            root,
+          });
+
+    const makeRelativeLabel = (target) => {
+      const relOffsetStr = safeOffset
+        ? ` (مبدأ ${safeSyncBasePage}${safeOffset > 0 ? "+" : ""}${safeOffset})`
+        : ` (مبدأ ${safeSyncBasePage})`;
+      return `اسلاید ${target}${relOffsetStr}`;
+    };
+
+    // Case 1: started from page 1 or navigated before syncBasePage -> absolute only.
+    if (safeSyncBasePage === 1 || filePage < safeSyncBasePage) {
+      if (absoluteTargetNum === null) {
+        return buildResolvedMatch(
+          [],
+          `شماره نامعتبر: ${rawAbsoluteTarget}`,
+          null,
+          0,
+          {
+            ...metaBase,
+            mappingMode: "absolute",
+            relativeTargetNum: null,
+          },
+        );
+      }
+      const absMatches = findPrefixMatches(absoluteTargetNum);
+      return buildResolvedMatch(
+        absMatches,
+        `اسلاید ${absoluteTargetNum}${offsetStr}`,
+        absoluteTargetNum,
+        matchIndex,
+        { ...metaBase, mappingMode: "absolute", relativeTargetNum: null },
+      );
     }
 
-    const matches = findAllMatches(
-      (sample) => M.matchSlidePrefix(sample, targetNum),
-      { checkPrefixOnly: true },
-    );
+    // Case 3: mapping already locked for (fileKey, syncBasePage).
+    const lockedMapping = getStoredSyncMapping(fileKey, safeSyncBasePage);
+    if (lockedMapping === "relative") {
+      if (relativeTargetNum === null) {
+        return buildResolvedMatch(
+          [],
+          `شماره نامعتبر: ${rawRelativeTarget}`,
+          null,
+          0,
+          {
+            ...metaBase,
+            mappingMode: "relative",
+          },
+        );
+      }
+      const relMatches = findPrefixMatches(relativeTargetNum);
+      return buildResolvedMatch(
+        relMatches,
+        makeRelativeLabel(relativeTargetNum),
+        relativeTargetNum,
+        matchIndex,
+        { ...metaBase, mappingMode: "relative" },
+      );
+    }
+
+    if (lockedMapping === "absolute") {
+      if (absoluteTargetNum === null) {
+        return buildResolvedMatch(
+          [],
+          `شماره نامعتبر: ${rawAbsoluteTarget}`,
+          null,
+          0,
+          {
+            ...metaBase,
+            mappingMode: "absolute",
+          },
+        );
+      }
+      const absMatches = findPrefixMatches(absoluteTargetNum);
+      return buildResolvedMatch(
+        absMatches,
+        `اسلاید ${absoluteTargetNum}${offsetStr}`,
+        absoluteTargetNum,
+        matchIndex,
+        { ...metaBase, mappingMode: "absolute" },
+      );
+    }
+
+    // Case 2: mid-document start and mapping not yet locked.
+    // Always try absolute first to preserve existing behavior.
+    if (absoluteTargetNum === null && relativeTargetNum === null) {
+      return buildResolvedMatch(
+        [],
+        `شماره نامعتبر: ${rawAbsoluteTarget}`,
+        null,
+        0,
+        {
+          ...metaBase,
+          mappingMode: "absolute",
+        },
+      );
+    }
+
+    const absMatches = findPrefixMatches(absoluteTargetNum);
+    if (absMatches.length > 0) {
+      return buildResolvedMatch(
+        absMatches,
+        `اسلاید ${absoluteTargetNum}${offsetStr}`,
+        absoluteTargetNum,
+        matchIndex,
+        { ...metaBase, mappingMode: "absolute" },
+      );
+    }
+
+    if (relativeTargetNum !== null) {
+      const relMatches = findPrefixMatches(relativeTargetNum);
+      if (relMatches.length > 0) {
+        return buildResolvedMatch(
+          relMatches,
+          makeRelativeLabel(relativeTargetNum),
+          relativeTargetNum,
+          matchIndex,
+          { ...metaBase, mappingMode: "relative" },
+        );
+      }
+    }
 
     return buildResolvedMatch(
-      matches,
-      `اسلاید ${targetNum}${offsetStr}`,
-      targetNum,
-      matchIndex,
+      [],
+      `اسلاید ${absoluteTargetNum ?? rawAbsoluteTarget}${offsetStr}`,
+      absoluteTargetNum,
+      0,
+      { ...metaBase, mappingMode: "absolute" },
     );
   }
 
@@ -1341,31 +1500,6 @@
       parent = parent.parentElement;
     }
     return null;
-  }
-
-  function scrollToWithOffset(
-    el,
-    offsetPx = SCROLL_TOP_OFFSET + activeScrollOffsetPx,
-  ) {
-    const container = findScrollableAncestor(el);
-    if (container) {
-      const containerRect = container.getBoundingClientRect();
-      const elRect = el.getBoundingClientRect();
-      const targetTop =
-        container.scrollTop + (elRect.top - containerRect.top) - offsetPx;
-
-      container.scrollTo({
-        top: Math.max(0, targetTop),
-        behavior: "smooth",
-      });
-    } else {
-      const targetTop =
-        el.getBoundingClientRect().top + window.scrollY - offsetPx;
-      window.scrollTo({
-        top: Math.max(0, targetTop),
-        behavior: "smooth",
-      });
-    }
   }
 
   // --- بخش تشخیص پیام آخر و ارسال خودکار «ادامه بده» ---
@@ -1986,7 +2120,18 @@
       showToast(`پیدا نشد: ${label}`, false);
     }
 
-    return { el, label, targetNum, matchCount, matchIndex };
+    return {
+      el,
+      label,
+      targetNum,
+      matchCount,
+      matchIndex,
+      matchEntries: resolved.matchEntries,
+      mappingMode: resolved.mappingMode,
+      syncBasePage: resolved.syncBasePage,
+      absoluteTargetNum: resolved.absoluteTargetNum,
+      relativeTargetNum: resolved.relativeTargetNum,
+    };
   }
 
   function notifyAutoContinueStatus(payload) {
@@ -2075,15 +2220,23 @@
       }
 
       const resolved = resolveMatch(current);
-      maybeAutoContinue(current, resolved.el, resolved.targetNum).catch(
-        (error) => {
-          debugLog("Auto-continue retry failed:", error);
-        },
-      );
+      maybeAutoContinue(
+        current,
+        resolved.el,
+        resolved.targetNum,
+        resolved.mappingMode,
+      ).catch((error) => {
+        debugLog("Auto-continue retry failed:", error);
+      });
     }, 1000);
   }
 
-  async function maybeAutoContinue(msg, matchedEl, targetNum) {
+  async function maybeAutoContinue(
+    msg,
+    matchedEl,
+    targetNum,
+    mappingMode = "absolute",
+  ) {
     if (!msg || msg.autoContinue !== true) {
       clearAutoContinueRetry();
       return;
@@ -2102,6 +2255,14 @@
       stats.lastMsgEl.contains(matchedEl),
     );
 
+    const safeSyncBasePage = M.toSafeSlideNum(msg.syncBasePage) ?? 1;
+    const isRelative =
+      msg.mode === "slide_prefix" && mappingMode === "relative";
+    const effectiveTotalPages =
+      isRelative && Number.isSafeInteger(msg.totalPages) && msg.totalPages >= 1
+        ? Math.max(1, msg.totalPages - safeSyncBasePage + 1)
+        : msg.totalPages;
+
     const decision = AC.evaluateAutoContinue(
       policyState,
       {
@@ -2110,7 +2271,7 @@
         usedFallback: stats.usedFallback,
         targetNum,
         maxSlideInLastMsg: stats.maxSlideInLastMsg,
-        totalPages: msg.totalPages,
+        totalPages: effectiveTotalPages,
         offset: msg.offset,
         mode: msg.mode,
         hasMatchedEl: Boolean(matchedEl),
@@ -2717,17 +2878,29 @@
         AC.recordManualPageTurn(policyState, payload.filePage);
       }
 
-      // ابتدا نتایج را فقط یک بار پیدا می‌کنیم.
       const syncResult = performSync(payload, "", 0);
 
-      // عناصر DOM و اطلاعات هر نتیجه برای انتخاب‌های بعدی ذخیره می‌شوند.
+      if (payload.fileKey) {
+        const safeBase = M.toSafeSlideNum(payload.syncBasePage) ?? 1;
+        if (safeBase === 1) {
+          clearSyncMappingsForFile(payload.fileKey);
+        } else if (
+          payload.mode === "slide_prefix" &&
+          syncResult.el &&
+          payload.filePage >= safeBase
+        ) {
+          storeSyncMapping(payload.fileKey, safeBase, syncResult.mappingMode);
+        }
+      }
+
       storeSyncSnapshot(payload, syncResult);
-
       scheduleHeadingAnnotation();
-
-      maybeAutoContinue(payload, syncResult.el, syncResult.targetNum).catch(
-        () => {},
-      );
+      maybeAutoContinue(
+        payload,
+        syncResult.el,
+        syncResult.targetNum,
+        syncResult.mappingMode,
+      ).catch(() => {});
 
       sendResponse({
         ok: true,
@@ -2736,10 +2909,12 @@
         targetNum: syncResult.targetNum,
         matchCount: syncResult.matchCount,
         matchIndex: syncResult.matchIndex,
+        mappingMode: syncResult.mappingMode,
+        syncBasePage: syncResult.syncBasePage,
+        absoluteTargetNum: syncResult.absoluteTargetNum,
+        relativeTargetNum: syncResult.relativeTargetNum,
         platform: getPlatform(),
       });
-
-      return false;
     }
 
     if (msg.type === "SELECT_SYNC_MATCH") {
@@ -2777,4 +2952,54 @@
   });
 
   startHeadingBadgeObserver();
+
+  const MAX_SYNC_MAPPINGS = 20;
+  const syncMappingByFileKey = new Map(); // `${fileKey}::${syncBasePage}` -> "absolute" | "relative"
+
+  function getSyncMappingKey(fileKey, syncBasePage) {
+    const safeFileKey = typeof fileKey === "string" && fileKey ? fileKey : "";
+    const safeBase = M.toSafeSlideNum(syncBasePage) ?? 1;
+    if (!safeFileKey || safeBase <= 1) return null;
+    return `${safeFileKey}::${safeBase}`;
+  }
+
+  function getStoredSyncMapping(fileKey, syncBasePage) {
+    const key = getSyncMappingKey(fileKey, syncBasePage);
+    if (!key) return null;
+    const value = syncMappingByFileKey.get(key);
+    return value === "absolute" || value === "relative" ? value : null;
+  }
+
+  function clearSyncMappingsForFile(fileKey, keepKey = null) {
+    const safeFileKey = typeof fileKey === "string" && fileKey ? fileKey : "";
+    if (!safeFileKey) return;
+    for (const existingKey of Array.from(syncMappingByFileKey.keys())) {
+      if (existingKey === keepKey) continue;
+      const sep = existingKey.lastIndexOf("::");
+      if (sep !== -1 && existingKey.slice(0, sep) === safeFileKey) {
+        syncMappingByFileKey.delete(existingKey);
+      }
+    }
+  }
+
+  function storeSyncMapping(fileKey, syncBasePage, mappingMode) {
+    const safeFileKey = typeof fileKey === "string" && fileKey ? fileKey : "";
+    const safeBase = M.toSafeSlideNum(syncBasePage) ?? 1;
+    if (!safeFileKey) return;
+
+    if (safeBase <= 1) {
+      clearSyncMappingsForFile(safeFileKey);
+      return;
+    }
+    if (mappingMode !== "absolute" && mappingMode !== "relative") return;
+
+    const key = `${safeFileKey}::${safeBase}`;
+    clearSyncMappingsForFile(safeFileKey, key);
+    syncMappingByFileKey.delete(key);
+    syncMappingByFileKey.set(key, mappingMode);
+    while (syncMappingByFileKey.size > MAX_SYNC_MAPPINGS) {
+      const oldestKey = syncMappingByFileKey.keys().next().value;
+      syncMappingByFileKey.delete(oldestKey);
+    }
+  }
 })();

@@ -411,3 +411,299 @@ test("separate fileKeys stay isolated, conversation change clears caches, and de
   assert.equal(afterNav.ok, false);
   assert.equal(afterNav.stale, true);
 });
+
+function appendSlides(h, slides) {
+  const resp = h.createEl("model-response");
+  slides.forEach((title, idx) => {
+    resp.appendChild(
+      h.createEl("h3", {
+        text: title,
+        rect: { top: 100 + idx * 120, bottom: 130 + idx * 120, left: 0, right: 400, width: 400, height: 30 },
+      }),
+    );
+  });
+  h.body.appendChild(resp);
+  return resp;
+}
+
+test("mid-document start at page 19 locks relative mapping (19->1, 20->2, 21->3) even when absolute slide 20 appears later", async () => {
+  const h = createContentHarness();
+  const resp = appendSlides(h, [
+    "اسلاید 1: شروع محلی",
+    "اسلاید 2: ادامه محلی",
+    "اسلاید 3: پایان محلی",
+  ]);
+
+  // 1) Page 19 maps to slide 1 (relative)
+  const r19 = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 19,
+    totalPages: 21,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "pdf-rel",
+  });
+  assert.equal(r19.ok, true);
+  assert.equal(r19.found, true);
+  assert.equal(r19.mappingMode, "relative");
+  assert.equal(r19.targetNum, 1);
+  assert.equal(r19.syncBasePage, 19);
+  assert.equal(r19.absoluteTargetNum, 19);
+  assert.equal(r19.relativeTargetNum, 1);
+
+  // Add an unrelated absolute heading "اسلاید 20" before page 20 sync
+  resp.appendChild(
+    h.createEl("h3", {
+      text: "اسلاید 20: عنوان مطلق نامرتبط",
+      rect: { top: 900, bottom: 930, left: 0, right: 400, width: 400, height: 30 },
+    }),
+  );
+
+  // 2 & 4) Page 20 stays locked on relative -> slide 2 (not absolute 20)
+  const r20 = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 20,
+    totalPages: 21,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "pdf-rel",
+  });
+  assert.equal(r20.mappingMode, "relative");
+  assert.equal(r20.targetNum, 2);
+
+  // 3) Page 21 maps to slide 3
+  const r21 = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 21,
+    totalPages: 21,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "pdf-rel",
+  });
+  assert.equal(r21.mappingMode, "relative");
+  assert.equal(r21.targetNum, 3);
+});
+
+test("absolute mapping wins when page 19 exists in chat, and probe never locks mapping", async () => {
+  const h = createContentHarness();
+  appendSlides(h, [
+    "اسلاید 1: محلی",
+    "اسلاید 19: مطلق نوزدهم",
+    "اسلاید 20: مطلق بیستم",
+  ]);
+
+  // Probe must NOT lock mapping
+  const probe = await h.send({
+    type: "PROBE_SYNC_TO_PAGE",
+    filePage: 19,
+    totalPages: 21,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    fileKey: "pdf-abs",
+  });
+  assert.equal(probe.found, true);
+
+  // 5) Absolute wins over relative
+  const r19 = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 19,
+    totalPages: 21,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "pdf-abs",
+  });
+  assert.equal(r19.mappingMode, "absolute");
+  assert.equal(r19.targetNum, 19);
+
+  const r20 = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 20,
+    totalPages: 21,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "pdf-abs",
+  });
+  assert.equal(r20.mappingMode, "absolute");
+  assert.equal(r20.targetNum, 20);
+});
+
+test("syncBasePage=1 preserves absolute behavior, resets old mapping, and isolates different fileKeys", async () => {
+  const h = createContentHarness();
+  appendSlides(h, ["اسلاید 1: اول", "اسلاید 2: دوم", "اسلاید 19: نوزدهم"]);
+
+  // Lock file-a to relative on base 19 using a separate chat without slide 19? Here test reset & isolation:
+  const hRel = createContentHarness();
+  appendSlides(hRel, ["اسلاید 1: اول", "اسلاید 2: دوم"]);
+
+  const lockA = await hRel.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 19,
+    totalPages: 21,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "file-a",
+  });
+  assert.equal(lockA.mappingMode, "relative");
+  assert.equal(lockA.targetNum, 1);
+
+  // 8) file-b is unaffected
+  const fileB = await hRel.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 19,
+    totalPages: 21,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "file-b",
+  });
+  assert.equal(fileB.targetNum, 1);
+
+  // 6 & 7) Switching file-a back to syncBasePage=1 clears its prior relative mapping
+  const resetA = await hRel.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 19,
+    totalPages: 21,
+    syncBasePage: 1,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "file-a",
+  });
+  assert.equal(resetA.mappingMode, "absolute");
+  assert.equal(resetA.found, false);
+  assert.equal(resetA.targetNum, 19);
+
+  // 9) Navigating before syncBasePage uses absolute and never yields 0/negative targetNum
+  const beforeBase = await hRel.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 10,
+    totalPages: 21,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "file-b",
+  });
+  assert.equal(beforeBase.mappingMode, "absolute");
+  assert.equal(beforeBase.targetNum, 10);
+  assert.equal(beforeBase.relativeTargetNum, null);
+});
+
+test("offset applies to both absolute and relative mappings, and printed/in_file ignore relative mapping", async () => {
+  const h = createContentHarness();
+  appendSlides(h, [
+    "اسلاید 1: اول",
+    "اسلاید 4: چهارم",
+    "اسلاید 10 (صفحه در فایل: 19)",
+  ]);
+
+  // 10) Relative + positive offset (20 - 19 + 1 + 2 = 4)
+  const relPos = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 20,
+    totalPages: 25,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 2,
+    autoContinue: false,
+    fileKey: "pdf-off-pos",
+  });
+  assert.equal(relPos.mappingMode, "relative");
+  assert.equal(relPos.targetNum, 4);
+  assert.equal(relPos.absoluteTargetNum, 22);
+  assert.equal(relPos.relativeTargetNum, 4);
+
+  // Relative + negative offset (19 - 19 + 1 - 1 = 0 -> rejected safely)
+  const relNegZero = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 19,
+    totalPages: 25,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: -1,
+    autoContinue: false,
+    fileKey: "pdf-off-neg",
+  });
+  assert.equal(relNegZero.relativeTargetNum, null);
+  assert.equal(relNegZero.found, false);
+
+  // 11) in_file ignores syncBasePage=19
+  const inFile = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 19,
+    totalPages: 25,
+    syncBasePage: 19,
+    mode: "in_file",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "pdf-in-file",
+  });
+  assert.equal(inFile.found, true);
+  assert.equal(inFile.mappingMode, "absolute");
+  assert.equal(inFile.targetNum, 19);
+
+  // 11) printed ignores syncBasePage=19
+  const printed = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 19,
+    printedPage: 19,
+    totalPages: 25,
+    syncBasePage: 19,
+    mode: "printed",
+    offset: 0,
+    autoContinue: false,
+    fileKey: "pdf-printed",
+  });
+  assert.equal(printed.found, true);
+  assert.equal(printed.mappingMode, "absolute");
+  assert.equal(printed.targetNum, 19);
+});
+
+test("Auto-continue in relative mode compares against logicalTotalPages instead of physical totalPages", async () => {
+  const h = createContentHarness();
+  appendSlides(h, ["اسلاید 1: اول", "اسلاید 2: دوم"]);
+
+  const form = h.createEl("form");
+  const input = h.createEl("textarea", {
+    attrs: { "aria-label": "prompt" },
+    rect: { top: 500, bottom: 540, left: 0, right: 300, width: 300, height: 40 },
+  });
+  input.value = "";
+  const sendBtn = h.createEl("button", {
+    className: "send-button",
+    attrs: { "aria-label": "Send" },
+    rect: { top: 500, bottom: 540, left: 310, right: 360, width: 50, height: 40 },
+  });
+  sendBtn.click = () => { input.value = ""; };
+  form.appendChild(input);
+  form.appendChild(sendBtn);
+  h.body.appendChild(form);
+
+  // totalPages = 20, syncBasePage = 19 -> logicalTotalPages = 2 -> maxSlide 2 means PDF COMPLETE
+  const complete = await h.send({
+    type: "SYNC_TO_PAGE",
+    filePage: 20,
+    totalPages: 20,
+    syncBasePage: 19,
+    mode: "slide_prefix",
+    offset: 0,
+    autoContinue: true,
+    fileKey: "pdf-ac-complete",
+  });
+  assert.equal(complete.mappingMode, "relative");
+  assert.equal(input.value, ""); // blocked by pdf_complete using logicalTotalPages=2
+});

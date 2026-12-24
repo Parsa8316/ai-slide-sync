@@ -589,3 +589,34 @@ test("background routes SELECT_SYNC_MATCH to the PDF's pinned AI tab", async () 
   assert.equal(h.calls.tabsSendMessage[0].payload.matchIndex, 1);
 });
 
+test("background forwards syncBasePage unchanged in both PROBE_SYNC_TO_PAGE and SYNC_TO_PAGE", async () => {
+  const viewerUrl = "chrome-extension://test-ext-id/viewer.html?file=file%3A%2F%2F%2Fslides.pdf";
+  const h = createMockBackgroundHarness({
+    initialTabs: [
+      { id: 2, active: true, url: "https://gemini.google.com/app/1", title: "Gemini" },
+      { id: 50, active: false, url: viewerUrl, title: "slides.pdf" },
+    ],
+  });
+
+  const resp = await h.dispatchMessage(
+    {
+      type: "PDF_PAGE_CHANGED",
+      filePage: 20,
+      totalPages: 21,
+      syncBasePage: 19,
+      mode: "slide_prefix",
+      offset: 0,
+      autoContinue: false,
+      userInitiated: true,
+      fileKey: "pdf-base-19",
+      fileName: "lecture.pdf",
+    },
+    { id: h.EXT_ID, url: viewerUrl, tab: { id: 50 } }
+  );
+
+  assert.equal(resp.ok, true);
+  const probe = h.calls.tabsSendMessage.find((c) => c.payload.type === "PROBE_SYNC_TO_PAGE");
+  const sync = h.calls.tabsSendMessage.find((c) => c.payload.type === "SYNC_TO_PAGE");
+  assert.equal(probe.payload.syncBasePage, 19);
+  assert.equal(sync.payload.syncBasePage, 19);
+});

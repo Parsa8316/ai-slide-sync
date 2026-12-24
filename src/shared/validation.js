@@ -116,7 +116,8 @@
 
     parsed.hash = "";
     const fetchUrl = parsed.href;
-    const rawSegment = (parsed.pathname || "").split("/").pop() || "document.pdf";
+    const rawSegment =
+      (parsed.pathname || "").split("/").pop() || "document.pdf";
     let fileName = rawSegment;
     try {
       fileName = decodeURIComponent(rawSegment);
@@ -166,7 +167,8 @@
 
   function isValidPdfFileObject(file) {
     if (!file || typeof file !== "object") return false;
-    const mime = typeof file.type === "string" ? file.type.trim().toLowerCase() : "";
+    const mime =
+      typeof file.type === "string" ? file.type.trim().toLowerCase() : "";
     const name = typeof file.name === "string" ? file.name.trim() : "";
 
     if (mime === "application/pdf" || mime === "application/x-pdf") {
@@ -174,7 +176,10 @@
     }
 
     // On Windows/Linux, browsers may leave file.type empty or set application/octet-stream for local PDFs.
-    if ((mime === "" || mime === "application/octet-stream") && /\.pdf$/i.test(name)) {
+    if (
+      (mime === "" || mime === "application/octet-stream") &&
+      /\.pdf$/i.test(name)
+    ) {
       return true;
     }
 
@@ -216,7 +221,8 @@
         const currentFileParam = viewerParsed.searchParams.get("file");
         if (
           currentFileParam &&
-          normalizeFileIdentity(currentFileParam) === normalizeFileIdentity(targetUrl)
+          normalizeFileIdentity(currentFileParam) ===
+            normalizeFileIdentity(targetUrl)
         ) {
           return false;
         }
@@ -262,7 +268,8 @@
       totalPages = msg.totalPages;
     }
 
-    const rawOffset = msg.offset === undefined || msg.offset === null ? 0 : msg.offset;
+    const rawOffset =
+      msg.offset === undefined || msg.offset === null ? 0 : msg.offset;
     if (!isSafeIntInRange(rawOffset, MIN_OFFSET, MAX_OFFSET)) {
       return { ok: false, reason: "invalid_offset" };
     }
@@ -271,11 +278,29 @@
       msg.scrollOffsetPx === undefined || msg.scrollOffsetPx === null
         ? 0
         : msg.scrollOffsetPx;
-    if (!isSafeIntInRange(rawScrollOffsetPx, MIN_SCROLL_OFFSET_PX, MAX_SCROLL_OFFSET_PX)) {
+    if (
+      !isSafeIntInRange(
+        rawScrollOffsetPx,
+        MIN_SCROLL_OFFSET_PX,
+        MAX_SCROLL_OFFSET_PX,
+      )
+    ) {
       return { ok: false, reason: "invalid_scroll_offset" };
     }
+    
+    const rawSyncBasePage =
+      msg.syncBasePage === undefined || msg.syncBasePage === null
+        ? MIN_PAGE
+        : msg.syncBasePage;
+    if (!isSafeIntInRange(rawSyncBasePage, MIN_PAGE, MAX_PAGE)) {
+      return { ok: false, reason: "invalid_sync_base_page" };
+    }
+    if (totalPages !== null && rawSyncBasePage > totalPages) {
+      return { ok: false, reason: "invalid_sync_base_page" };
+    }
 
-    const mode = msg.mode === undefined || msg.mode === null ? "slide_prefix" : msg.mode;
+    const mode =
+      msg.mode === undefined || msg.mode === null ? "slide_prefix" : msg.mode;
     if (typeof mode !== "string" || !ALLOWED_SYNC_MODES.has(mode)) {
       return { ok: false, reason: "invalid_mode" };
     }
@@ -292,7 +317,10 @@
       typeof msg.fileKey === "string" ? msg.fileKey.slice(0, 128) : null;
     const fileName =
       typeof msg.fileName === "string"
-        ? msg.fileName.replace(/[\u0000-\u001F\u007F]/g, "").trim().slice(0, 240)
+        ? msg.fileName
+            .replace(/[\u0000-\u001F\u007F]/g, "")
+            .trim()
+            .slice(0, 240)
         : "";
 
     let continuePrompt = "ادامه بده";
@@ -317,6 +345,7 @@
         mode,
         offset: rawOffset,
         scrollOffsetPx: rawScrollOffsetPx,
+        syncBasePage: rawSyncBasePage,
         userInitiated: msg.userInitiated !== false,
         force: Boolean(msg.force),
         targetTabId,
@@ -338,10 +367,10 @@
       mode: payload.mode ?? "slide_prefix",
       offset: payload.offset ?? 0,
       scrollOffsetPx: payload.scrollOffsetPx ?? 0,
+      syncBasePage: payload.syncBasePage ?? 1,
       autoContinue: Boolean(payload.autoContinue),
     });
   }
-
 
   function selectTargetAiTab({
     aiTabs,
