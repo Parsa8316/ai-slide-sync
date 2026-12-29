@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/main.jpg" alt="نمایی از نمایشگر PDF افزونه AI Slide Sync" width="900" />
+  <img src="docs/main.jpg" alt="نمایی از نمایشگر PDF افزونه AI Slide Sync" width="100" />
 </p>
 
 <p align="center">
