@@ -5,11 +5,11 @@
 </div>
 
 
-<p align="center">
+<div align="center">
   <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?logo=googlechrome&logoColor=white" alt="Chrome Manifest V3" />
   <img src="https://img.shields.io/badge/version-0.9.5-blue" alt="نسخه 0.9.5" />
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" />
-</p>
+</div>
 
 ## معرفی
 
