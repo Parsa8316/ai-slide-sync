@@ -1,6 +1,9 @@
 # همگام‌سازی اسلایدها با هوش مصنوعی | AI Slide Sync
 <div align="center">
   <strong>صفحهٔ PDF را با توضیحات همان اسلاید در گفت‌وگوی هوش مصنوعی هماهنگ کنید.</strong>
+</div>
+
+<div align="center">
   <img src="docs/main.jpg" alt="نمایی از نمایشگر PDF افزونه AI Slide Sync" width="300" />
 </div>
 
